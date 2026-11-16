@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
@@ -1207,6 +1208,99 @@ static void attr_const_changed(void);
 
 void (*nv2a_raw_batch_hook)(Nv2aRawBatch *rb, float *attrs);
 
+/* RECOMP_SEGTIME2=1: segment timers over exec_run's fast path, the
+ * successor to RECOMP_SEGTIME (P1) on this tree's segment structure
+ * (design: L2L3-DESIGN.md section 1). Brackets are per run or per
+ * draw, never per word; each bucket times only every
+ * RECOMP_SEGTIME2_DIV-th invocation (default 1) and scales by the
+ * divisor, so the instrument's own clock reads can be traded against
+ * variance. The top-level buckets partition exec_run's fast path and
+ * are reconciled in nv2a_dk_perf against nv2a_exec_busy_us() over
+ * the same window, the shortfall printed as an explicit residual;
+ * the nested buckets (batch, widen, rangescan, queue, and qidx in
+ * the backend queue) are sub-splits and never enter that sum.
+ * Counting only: with the key absent the latch is 0, the only cost
+ * is the latch test at each site, and nothing is timed, stored or
+ * printed, so the build behaves exactly as without the probe. */
+static int s_seg2 = -1;
+static int s_seg2_div = 1;
+
+static inline int seg2_on(void)
+{
+    if (__builtin_expect(s_seg2 < 0, 0)) {
+        const char *e = getenv("RECOMP_SEGTIME2");
+        const char *d;
+        s_seg2 = e && e[0] == '1' ? 1 : 0;
+        d = getenv("RECOMP_SEGTIME2_DIV");
+        if (d) {
+            int v = atoi(d);
+            s_seg2_div = v > 0 ? v : 1;
+        }
+    }
+    return s_seg2;
+}
+
+int nv2a_segtime2_on(void)
+{
+    return seg2_on();
+}
+
+static inline uint64_t seg2_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+struct seg2_bucket {
+    uint64_t us;       /* accumulated, scaled by the divisor */
+    uint64_t calls;    /* invocations seen with the instrument on */
+    uint64_t brackets; /* invocations actually bracketed */
+};
+
+/* Take a bracket on this invocation if the divisor selects it. */
+static inline int seg2_sample(struct seg2_bucket *b, uint64_t *t0)
+{
+    if (!seg2_on())
+        return 0;
+    if ((b->calls++ % (uint64_t)s_seg2_div) != 0)
+        return 0;
+    b->brackets++;
+    *t0 = seg2_now_us();
+    return 1;
+}
+
+static inline void seg2_accum(struct seg2_bucket *b, uint64_t t0)
+{
+    b->us += (seg2_now_us() - t0) * (uint64_t)s_seg2_div;
+}
+
+static struct {
+    struct seg2_bucket ingest16, ingest32, inl, vpup, shadow;
+    struct seg2_bucket restloop, slowloop;
+    struct seg2_bucket batch, widen, rangescan, queue;
+} s_seg2b;
+
+/* Per bucket {us, calls, brackets} at out[3*i] in the order above
+ * (top level first, then nested), then out[33] = the divisor. */
+void nv2a_pb_exec_segtime2(uint64_t out[34])
+{
+    const struct seg2_bucket *b[11] = {
+        &s_seg2b.ingest16, &s_seg2b.ingest32, &s_seg2b.inl,
+        &s_seg2b.vpup, &s_seg2b.shadow, &s_seg2b.restloop,
+        &s_seg2b.slowloop, &s_seg2b.batch, &s_seg2b.widen,
+        &s_seg2b.rangescan, &s_seg2b.queue
+    };
+    int i;
+
+    for (i = 0; i < 11; i++) {
+        out[3 * i] = b[i]->us;
+        out[3 * i + 1] = b[i]->calls;
+        out[3 * i + 2] = b[i]->brackets;
+    }
+    out[33] = (uint64_t)s_seg2_div;
+}
+
 /* P1 variant (a), the 16-bit index path. JSRF draws with
  * ARRAY_ELEMENT16 only (the campaign's census: 100% of indices, 46-58%
  * of pushbuffer words at 99th Street), and they used to be widened to
@@ -1233,12 +1327,19 @@ static int u16idx_on(void)
 static void idx_widen(void)
 {
     uint32_t i, n = s_gpu.idx_count;
+    uint64_t s2t = 0;
+    const int s2on = seg2_sample(&s_seg2b.widen, &s2t);
 
-    if (!s_gpu.idx_w16)
+    if (!s_gpu.idx_w16) {
+        if (s2on)
+            seg2_accum(&s_seg2b.widen, s2t);
         return;
+    }
     s_gpu.idx_w16 = 0;
     for (i = 0; i < n; i++)
         s_gpu.idx[i] = s_idx16[i];
+    if (s2on)
+        seg2_accum(&s_seg2b.widen, s2t);
 }
 
 static inline int pb_fast(void);
@@ -1256,12 +1357,19 @@ static void batch_index_range(uint32_t *lowest, uint32_t *highest)
         *highest = s_gpu.idx_hi;
         return;
     }
-    idx_widen();
-    /* In locals, so the compiler sees nothing in the loop writes them and
-     * does it a vector at a time. */
-    for (i = 0; i < count; i++) {
-        low = index[i] < low ? index[i] : low;
-        high = index[i] > high ? index[i] : high;
+    {
+        uint64_t s2t = 0;
+        const int s2on = seg2_sample(&s_seg2b.rangescan, &s2t);
+
+        idx_widen();
+        /* In locals, so the compiler sees nothing in the loop writes them and
+         * does it a vector at a time. */
+        for (i = 0; i < count; i++) {
+            low = index[i] < low ? index[i] : low;
+            high = index[i] > high ? index[i] : high;
+        }
+        if (s2on)
+            seg2_accum(&s_seg2b.rangescan, s2t);
     }
     *lowest = low;
     *highest = high;
@@ -1350,16 +1458,24 @@ static void raw_batch(void)
     uint32_t lowest, highest, vertices, i, a;
     uint16_t present = 0, direct = 0;
     int absolute;
+    uint64_t s2t = 0;
+    const int s2on = seg2_sample(&s_seg2b.batch, &s2t);
 
     attr_const_init();
     batch_index_range(&lowest, &highest);
     vertices = highest - lowest + 1;
-    if (vertices > 1u << 20)
+    if (vertices > 1u << 20) {
+        if (s2on)
+            seg2_accum(&s_seg2b.batch, s2t);
         return;                                /* not a real batch */
+    }
     if (!reserve_units((void **)&s_raw_attrs, &s_raw_cap_v, vertices,
                        NV2A_RAW_ATTRS * 4 * sizeof(float))
-        || !reserve_units((void **)&s_raw_idx, &s_raw_cap_i, s_gpu.idx_count, sizeof(uint32_t)))
+        || !reserve_units((void **)&s_raw_idx, &s_raw_cap_i, s_gpu.idx_count, sizeof(uint32_t))) {
+        if (s2on)
+            seg2_accum(&s_seg2b.batch, s2t);
         return;
+    }
 
     for (a = 0; a < NV2A_RAW_ATTRS && a < NV_VERTEX_ATTRS; a++)
         if (s_gpu.attr[a].size != 0 && s_gpu.attr[a].stride != 0)
@@ -1395,7 +1511,16 @@ static void raw_batch(void)
         nv2a_raw_batch_hook(&rb, s_raw_attrs);
         rb.vp_const_gen_prev = 0;              /* it may have changed them: all rows */
     }
-    s_backend->draw_raw(&rb);
+    if (s2on)
+        seg2_accum(&s_seg2b.batch, s2t);
+    {
+        uint64_t s2qt = 0;
+        const int s2qon = seg2_sample(&s_seg2b.queue, &s2qt);
+
+        s_backend->draw_raw(&rb);
+        if (s2qon)
+            seg2_accum(&s_seg2b.queue, s2qt);
+    }
     s_gpu.tris_drawn += s_gpu.idx_count / 3;
     s_gpu.drawn_offset = s_gpu.color_offset;
     s_gpu.drawn_pitch = s_gpu.pitch;
@@ -2768,6 +2893,8 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
             switch (method) {
             case NV097_ARRAY_ELEMENT16:         /* two 16-bit indices a word */
                 if (s_gpu.prim) {
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.ingest16, &s2t);
                     uint32_t k = (NV_MAX_INDICES - s_gpu.idx_count) / 2, *d;
                     uint32_t lo = s_gpu.idx_lo, hi = s_gpu.idx_hi;
                     if (k > n) k = n;
@@ -2793,8 +2920,17 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                     s_gpu.idx_lo = lo;
                     s_gpu.idx_hi = hi;
                     s_gpu.idx_count += 2 * k;
+                    if (s2on)
+                        seg2_accum(&s_seg2b.ingest16, s2t);
                 }
-                if (!datashadow) shadow_run(method, p, n);
+                if (!datashadow) {
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.shadow, &s2t);
+
+                    shadow_run(method, p, n);
+                    if (s2on)
+                        seg2_accum(&s_seg2b.shadow, s2t);
+                }
                 s_ws.idx += n;
                 return;
             case 0x1808:                        /* ARRAY_ELEMENT32 */
@@ -2802,6 +2938,9 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                     uint32_t k = NV_MAX_INDICES - s_gpu.idx_count, *d;
                     idx_widen();
                     uint32_t lo = s_gpu.idx_lo, hi = s_gpu.idx_hi;
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.ingest32, &s2t);
+
                     if (k > n) k = n;
                     d = s_gpu.idx + s_gpu.idx_count;
                     for (i = 0; i < k; i++) {
@@ -2812,18 +2951,39 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                     s_gpu.idx_lo = lo;
                     s_gpu.idx_hi = hi;
                     s_gpu.idx_count += k;
+                    if (s2on)
+                        seg2_accum(&s_seg2b.ingest32, s2t);
                 }
-                if (!datashadow) shadow_run(method, p, n);
+                if (!datashadow) {
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.shadow, &s2t);
+
+                    shadow_run(method, p, n);
+                    if (s2on)
+                        seg2_accum(&s_seg2b.shadow, s2t);
+                }
                 s_ws.idx += n;
                 return;
             case NV097_INLINE_ARRAY:
                 if (s_gpu.prim) {
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.inl, &s2t);
                     uint32_t k = NV_MAX_INLINE - s_gpu.inline_count;
+
                     if (k > n) k = n;
                     memcpy(s_gpu.inline_buf + s_gpu.inline_count, p, (size_t)k * 4);
                     s_gpu.inline_count += k;
+                    if (s2on)
+                        seg2_accum(&s_seg2b.inl, s2t);
                 }
-                if (!datashadow) shadow_run(method, p, n);
+                if (!datashadow) {
+                    uint64_t s2t = 0;
+                    const int s2on = seg2_sample(&s_seg2b.shadow, &s2t);
+
+                    shadow_run(method, p, n);
+                    if (s2on)
+                        seg2_accum(&s_seg2b.shadow, s2t);
+                }
                 s_ws.inl += n;
                 return;
             default:
@@ -2831,34 +2991,53 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
             }
         } else if (method >= NV097_SET_TRANSFORM_PROGRAM
                 && method < NV097_SET_TRANSFORM_CONSTANT + 0x80) {
+            uint64_t s2t = 0;
+            const int s2on = seg2_sample(&s_seg2b.vpup, &s2t);
+
             i = vp_upload_run(method, p, n);
+            if (s2on)
+                seg2_accum(&s_seg2b.vpup, s2t);
         }
-        for (; i < n; i++) {
-            uint32_t m = noninc ? method : method + i * 4;
-            if (m < 0x2000u && s_plain[m / 4]) {
-                shadow_write(m, p[i]);
-                /* The noting, trimmed: a register count per run, folded
-                 * into the total below. unhandled_total is only ever read
-                 * by the report, so batching it within a run is invisible. */
-                if (note_trim)
-                    trim_noted++;
-                else if (unhandled_on())
-                    note_unhandled(m, p[i]);
-                s_ws.plain++;
-            } else {
-                if (!note_trim)
-                    rest_note(0, m);
-                nv2a_pb_exec_method(0, m, p[i]);
+        {
+            uint64_t s2t = 0;
+            const int s2on = seg2_sample(&s_seg2b.restloop, &s2t);
+
+            for (; i < n; i++) {
+                uint32_t m = noninc ? method : method + i * 4;
+                if (m < 0x2000u && s_plain[m / 4]) {
+                    shadow_write(m, p[i]);
+                    /* The noting, trimmed: a register count per run, folded
+                     * into the total below. unhandled_total is only ever read
+                     * by the report, so batching it within a run is invisible. */
+                    if (note_trim)
+                        trim_noted++;
+                    else if (unhandled_on())
+                        note_unhandled(m, p[i]);
+                    s_ws.plain++;
+                } else {
+                    if (!note_trim)
+                        rest_note(0, m);
+                    nv2a_pb_exec_method(0, m, p[i]);
+                }
             }
+            if (s2on)
+                seg2_accum(&s_seg2b.restloop, s2t);
         }
         if (trim_noted)
             s_gpu.unhandled_total += trim_noted;
         return;
     }
-    for (; i < n; i++) {
-        if (!note_trim)
-            rest_note(subch, noninc ? method : method + i * 4);
-        nv2a_pb_exec_method(subch, noninc ? method : method + i * 4, p[i]);
+    {
+        uint64_t s2t = 0;
+        const int s2on = seg2_sample(&s_seg2b.slowloop, &s2t);
+
+        for (; i < n; i++) {
+            if (!note_trim)
+                rest_note(subch, noninc ? method : method + i * 4);
+            nv2a_pb_exec_method(subch, noninc ? method : method + i * 4, p[i]);
+        }
+        if (s2on)
+            seg2_accum(&s_seg2b.slowloop, s2t);
     }
 }
 

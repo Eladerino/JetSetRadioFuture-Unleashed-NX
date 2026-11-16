@@ -5829,6 +5829,81 @@ void nv2a_dk_perf(char *buf, size_t n, double secs)
                  (double)(sleep_us - last_sleep) / 1000.0 / f, (double)(sleeps - last_sleeps) / f,
                  (double)(hits - last_hits) / f, kicks - last_kicks);
     {
+        /* RECOMP_SEGTIME2=1 (L2L3-DESIGN.md section 1): exec_run's
+         * segment split over this same window, reconciled against the
+         * walk above: residual is whatever the top-level buckets do
+         * not cover (scan's decode and snapshot work, kick/poll
+         * overhead, exec_method entries reached outside exec_run).
+         * dispatch is restloop with batch assembly and the queue
+         * producer removed: the per-word method dispatch remainder.
+         * Bucket order per the accessors: exec {ingest16, ingest32,
+         * inline, vpup, shadow, restloop, slowloop | batch, widen,
+         * rangescan, queue}, each {us, calls, brackets}; queue forms
+         * {rebase, copy, narrow, wide, widen16}, each {ns, idx,
+         * draws}. Printed only with the key set. */
+        extern int nv2a_segtime2_on(void);
+        extern void nv2a_pb_exec_segtime2(uint64_t out[34]);
+        extern void nv2a_backend_queue_segtime2(uint64_t out[17]);
+        static uint64_t last_e2[34], last_q2[17];
+        if (nv2a_segtime2_on()) {
+            uint64_t e2[34], q2[17], de[34], dq[17];
+            double draws = s_st.draws ? (double)s_st.draws : 1.0;
+            double busy_f = (double)(busy - last_busy) / f;
+            double top_f, resid, dispatch, qidx_f;
+            size_t at = strlen(buf);
+            int i2;
+
+            nv2a_pb_exec_segtime2(e2);
+            nv2a_backend_queue_segtime2(q2);
+            for (i2 = 0; i2 < 34; i2++) {
+                de[i2] = e2[i2] - last_e2[i2];
+                last_e2[i2] = e2[i2];
+            }
+            for (i2 = 0; i2 < 17; i2++) {
+                dq[i2] = q2[i2] - last_q2[i2];
+                last_q2[i2] = q2[i2];
+            }
+            top_f = (double)(de[0] + de[3] + de[6] + de[9] + de[12]
+                             + de[15] + de[18]) / f;
+            resid = busy_f - top_f;
+            dispatch = (double)de[15] / f - (double)de[21] / f
+                     - (double)de[30] / f;
+            qidx_f = (double)(dq[0] + dq[3] + dq[6] + dq[9] + dq[12])
+                   / 1000.0 / f;
+            if (at < n)
+                at += (size_t)snprintf(buf + at, n - at,
+                         "\n[perf] segtime2 div %u: ingest16 %.1f us/f, %.2f us/draw (%.0f br/f);"
+                         " ingest32 %.1f (%.0f); inline %.1f (%.0f); vpup %.1f (%.0f);"
+                         " shadow %.1f (%.0f); restloop %.1f (%.0f); slowloop %.1f (%.0f);"
+                         " sum %.1f us/f; busy %.1f us/f; residual %.1f us/f, %.1f%% of walk",
+                         (unsigned)e2[33],
+                         (double)de[0] / f, (double)de[0] / draws, (double)de[2] / f,
+                         (double)de[3] / f, (double)de[5] / f,
+                         (double)de[6] / f, (double)de[8] / f,
+                         (double)de[9] / f, (double)de[11] / f,
+                         (double)de[12] / f, (double)de[14] / f,
+                         (double)de[15] / f, (double)de[17] / f,
+                         (double)de[18] / f, (double)de[20] / f,
+                         top_f, busy_f, resid,
+                         busy_f > 0.0 ? 100.0 * resid / busy_f : 0.0);
+            if (at < n)
+                at += (size_t)snprintf(buf + at, n - at,
+                         "\n[perf] segtime2 sub: batch %.1f us/f, %.2f us/draw (%.0f br/f);"
+                         " widen %.1f (%.0f); rangescan %.1f (%.0f);"
+                         " queue %.1f us/f, %.2f us/draw (%.0f); dispatch %.1f us/f;"
+                         " qidx %.1f us/f (%.0f br/f): rebase %.1f, copy %.1f,"
+                         " narrow %.1f, wide %.1f, widen16 %.1f",
+                         (double)de[21] / f, (double)de[21] / draws, (double)de[23] / f,
+                         (double)de[24] / f, (double)de[26] / f,
+                         (double)de[27] / f, (double)de[29] / f,
+                         (double)de[30] / f, (double)de[30] / draws, (double)de[32] / f,
+                         dispatch, qidx_f, (double)dq[16] / f,
+                         (double)dq[0] / 1000.0 / f, (double)dq[3] / 1000.0 / f,
+                         (double)dq[6] / 1000.0 / f, (double)dq[9] / 1000.0 / f,
+                         (double)dq[12] / 1000.0 / f);
+        }
+    }
+    {
         /* Which methods "the rest" is: the slow path's words, by method. */
         uint32_t m[6], c[6];
         int k, nt = nv2a_pb_exec_rest_top(m, c, 6);

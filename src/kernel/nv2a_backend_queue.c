@@ -208,6 +208,72 @@ static uint64_t q_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* RECOMP_SEGTIME2=1: q_draw's index segment by form, the queue half of
+ * RECOMP_SEGTIME2 (see nv2a_pb_exec_dk.c). One bracket per draw over
+ * the whole segment, its time charged to the form the draw took:
+ * raw16-rebase, raw16-copy, narrow, wide, and the raw16 widen loop.
+ * Accumulated in ns: these segments run ~0.3 us per draw, where the
+ * whole-us truncation RECOMP_SEGTIME used would quantise them away;
+ * nv2a_dk_perf converts. Index and draw counts are exact (counted on
+ * every draw with the key set); only the time is sampled, by
+ * RECOMP_SEGTIME2_DIV as in the executor. Counting only: with the
+ * key absent nothing is timed or stored. */
+static int s_seg2_q = -1;
+static int s_seg2_q_div = 1;
+
+static int seg2_on_q(void)
+{
+    if (__builtin_expect(s_seg2_q < 0, 0)) {
+        const char *e = getenv("RECOMP_SEGTIME2");
+        const char *d;
+
+        s_seg2_q = e && e[0] == '1' ? 1 : 0;
+        d = getenv("RECOMP_SEGTIME2_DIV");
+        if (d) {
+            int v = atoi(d);
+            s_seg2_q_div = v > 0 ? v : 1;
+        }
+    }
+    return s_seg2_q;
+}
+
+struct seg2_qform {
+    uint64_t ns, idx, draws;
+};
+
+static struct {
+    struct seg2_qform rebase, copy, narrow, wide, widen16;
+    uint64_t calls, brackets;
+} s_qseg2;
+
+static inline int seg2_sample_q(uint64_t *t0)
+{
+    if ((s_qseg2.calls++ % (uint64_t)s_seg2_q_div) != 0)
+        return 0;
+    s_qseg2.brackets++;
+    *t0 = q_ns();
+    return 1;
+}
+
+/* Per form {ns, idx, draws} at out[3*i] in the order rebase, copy,
+ * narrow, wide, widen16; out[15] = calls, out[16] = brackets. */
+void nv2a_backend_queue_segtime2(uint64_t out[17])
+{
+    const struct seg2_qform *fm[5] = {
+        &s_qseg2.rebase, &s_qseg2.copy, &s_qseg2.narrow,
+        &s_qseg2.wide, &s_qseg2.widen16
+    };
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        out[3 * i] = fm[i]->ns;
+        out[3 * i + 1] = fm[i]->idx;
+        out[3 * i + 2] = fm[i]->draws;
+    }
+    out[15] = s_qseg2.calls;
+    out[16] = s_qseg2.brackets;
+}
+
 static inline void cpu_relax(void)
 {
 #if defined(__aarch64__)
@@ -596,32 +662,51 @@ static void q_draw(const Nv2aRawBatch *b)
         at += sizeof b->attr_const;
     }
     memcpy(rec + at, (const uint8_t *)b + B_TAIL, sizeof(Nv2aRawBatch) - B_TAIL);
-    if (b->indices_raw16) {
-        /* The executor kept them 16-bit (RECOMP_PB_U16IDX): a range of at
-         * most 65536 vertices, so idx16 holds whenever the switch is on. */
-        const uint16_t *ix = (const uint16_t *)(const void *)b->indices;
-        if (idx16) {
+    {
+        struct seg2_qform *s2fm = NULL;
+        const int s2on = seg2_on_q();
+        uint64_t s2t = 0;
+        const int s2br = s2on ? seg2_sample_q(&s2t) : 0;
+
+        if (b->indices_raw16) {
+            /* The executor kept them 16-bit (RECOMP_PB_U16IDX): a range of at
+             * most 65536 vertices, so idx16 holds whenever the switch is on. */
+            const uint16_t *ix = (const uint16_t *)(const void *)b->indices;
+            if (idx16) {
+                uint16_t *o = (uint16_t *)(rec + idx_at);
+                if (b->index_base) {
+                    nv2a_u16_rebase(ix, b->index_count, b->index_base, o);
+                    s2fm = &s_qseg2.rebase;
+                } else {
+                    memcpy(o, ix, (size_t)b->index_count * 2);
+                    s2fm = &s_qseg2.copy;
+                }
+                st_idx_bytes += (size_t)b->index_count * 2;
+            } else {
+                uint32_t *o = (uint32_t *)(rec + idx_at), ii;
+                for (ii = 0; ii < b->index_count; ii++)
+                    o[ii] = ix[ii];         /* index_base still to subtract */
+                st_idx_bytes += (size_t)b->index_count * 4;
+                s2fm = &s_qseg2.widen16;
+            }
+        } else if (idx16) {
             uint16_t *o = (uint16_t *)(rec + idx_at);
-            if (b->index_base)
-                nv2a_u16_rebase(ix, b->index_count, b->index_base, o);
-            else
-                memcpy(o, ix, (size_t)b->index_count * 2);
-            st_idx_bytes += (size_t)b->index_count * 2;
-        } else {
-            uint32_t *o = (uint32_t *)(rec + idx_at), ii;
+            uint32_t ii;
             for (ii = 0; ii < b->index_count; ii++)
-                o[ii] = ix[ii];         /* index_base still to subtract */
+                o[ii] = (uint16_t)(b->indices[ii] - b->index_base);
+            st_idx_bytes += (size_t)b->index_count * 2;
+            s2fm = &s_qseg2.narrow;
+        } else {
+            memcpy(rec + idx_at, b->indices, (size_t)b->index_count * 4);
             st_idx_bytes += (size_t)b->index_count * 4;
+            s2fm = &s_qseg2.wide;
         }
-    } else if (idx16) {
-        uint16_t *o = (uint16_t *)(rec + idx_at);
-        uint32_t ii;
-        for (ii = 0; ii < b->index_count; ii++)
-            o[ii] = (uint16_t)(b->indices[ii] - b->index_base);
-        st_idx_bytes += (size_t)b->index_count * 2;
-    } else {
-        memcpy(rec + idx_at, b->indices, (size_t)b->index_count * 4);
-        st_idx_bytes += (size_t)b->index_count * 4;
+        if (s2on && s2fm) {
+            s2fm->idx += b->index_count;
+            s2fm->draws++;
+            if (s2br)
+                s2fm->ns += (q_ns() - s2t) * (uint64_t)s_seg2_q_div;
+        }
     }
     if (np) {
         float *o = (float *)(rec + attrs_at);
