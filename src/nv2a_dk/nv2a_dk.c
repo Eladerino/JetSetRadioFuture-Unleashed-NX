@@ -3859,7 +3859,8 @@ static void present(int show_loading)
         dst.z = 0;
         dst.depth = 1;
 #if defined(XBOXRECOMP_DK_MENU)
-        if (xbox_video_widescreen()) {  /* widescreen: fill the screen, no letterbox */
+        extern int nv2a_widescreen(void);
+        if (nv2a_widescreen()) {  /* widescreen: fill the screen, no letterbox */
             dst.width = s_fb_w; dst.height = s_fb_h; dst.x = 0; dst.y = 0;
         }
 #endif
