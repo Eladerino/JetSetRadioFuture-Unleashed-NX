@@ -1337,6 +1337,17 @@ NTSTATUS __stdcall xbox_NtCreateFile(
 
 unsigned long long g_read_bytes, g_read_calls;
 
+/* JSRF_MUSIC_EOF_FIX latch (default off): the key's presence in
+ * options.txt arms the EOF translation on the NtReadFile error path
+ * below (drafted in MUSIC-FIX-DRAFT.md; ship gate there). Latched at
+ * first use, like the other kernel switches. */
+static int music_eof_fix_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("JSRF_MUSIC_EOF_FIX") ? 1 : 0;
+    return on;
+}
+
 NTSTATUS __stdcall xbox_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
@@ -1411,9 +1422,37 @@ NTSTATUS __stdcall xbox_NtReadFile(
                         FileHandle, (unsigned long)Length);
             }
         }
-        IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
-        IoStatusBlock->Information = 0;
-        return STATUS_UNSUCCESSFUL;
+        /* Gated EOF translation (JSRF_MUSIC_EOF_FIX, default off;
+         * drafted in MUSIC-FIX-DRAFT.md, ship gate there): if the
+         * platform stack returned -1 for a read starting at or past
+         * the file's real end, the read is semantically at EOF -- a
+         * conforming stack returns 0 and the shared tail below turns
+         * that into STATUS_END_OF_FILE. Translate by falling through
+         * with n = 0, so the result is the genuine EOF result in
+         * every observable (status, zero count, zero-filled buffer,
+         * position left at the offset), instead of the
+         * STATUS_UNSUCCESSFUL that wedges the guest's stream-start
+         * machinery. Error branch only, regular files only: no
+         * successful read and no read that could return data is
+         * touched, and with the key absent nothing here runs. */
+        if (music_eof_fix_on()) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                off >= 0 && off >= (long long)st.st_size) {
+                fprintf(stderr, "[READEOF] NtReadFile(handle=%p): read error at offset=%lld >= file size %lld errno=%d (%s) -> STATUS_END_OF_FILE (JSRF_MUSIC_EOF_FIX)%s%s\n",
+                        FileHandle, off, (long long)st.st_size, e,
+                        strerror(e), path ? " path=" : "",
+                        path ? path : "");
+                if (at_offset)
+                    lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+                n = 0;
+            }
+        }
+        if (n < 0) {
+            IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+            IoStatusBlock->Information = 0;
+            return STATUS_UNSUCCESSFUL;
+        }
     }
 
     /* A short read leaves the rest of the buffer as the title found it.
