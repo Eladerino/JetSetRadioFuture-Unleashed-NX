@@ -1364,7 +1364,53 @@ NTSTATUS __stdcall xbox_NtReadFile(
     if (n >= 0 && at_offset)
         lseek(fd, (off_t)ByteOffset->QuadPart + n, SEEK_SET);
     if (n < 0) {
-        XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
+        /* Unconditional, unlike the trace it replaces: a failed stream
+         * read is how the custom-music wedge announced itself (one
+         * STATUS_UNSUCCESSFUL at the end of a track, then every later
+         * stream stuck starting), and the errno is the only thing that
+         * says why the host read failed. Error path only; successful
+         * reads stay silent. The [READERR] line is the adxinst
+         * instrument's, so repro logs read identically (the offset is
+         * computed once here instead of inline; the value is the
+         * same -- a failed read does not move the position).
+         *
+         * Instrument-only addition: retry the identical read once,
+         * into a scratch buffer, and log the outcome as [READRETRY].
+         * The retry is a probe, not a recovery -- the return below is
+         * STATUS_UNSUCCESSFUL whatever it does, the guest buffer is
+         * never written, and a sequential read's position is restored
+         * after it. What it separates (FILELAYER-AUDIT.md): a retry
+         * that succeeds marks the error transient (media); a retry
+         * that fails identically at an offset at the file's end marks
+         * the platform EOF edge. */
+        int e = errno;
+        long long off = at_offset ? (long long)ByteOffset->QuadPart
+                                  : (long long)lseek(fd, 0, SEEK_CUR);
+        const char *path = w32_handle_path(FileHandle);
+        fprintf(stderr, "[READERR] NtReadFile(handle=%p) failed: offset=%lld len=%lu errno=%d (%s) -> STATUS_UNSUCCESSFUL (0xC0000001)%s%s\n",
+                FileHandle, off, (unsigned long)Length, e, strerror(e),
+                path ? " path=" : "", path ? path : "");
+        {
+            void *scratch = malloc(Length ? Length : 1);
+            if (scratch) {
+                off_t pos_before = at_offset ? (off_t)-1
+                                             : lseek(fd, 0, SEEK_CUR);
+                ssize_t n2 = at_offset
+                    ? pread(fd, scratch, Length, (off_t)ByteOffset->QuadPart)
+                    : read(fd, scratch, Length);
+                int e2 = (n2 < 0) ? errno : 0;
+                if (!at_offset && pos_before >= 0)
+                    lseek(fd, pos_before, SEEK_SET);
+                fprintf(stderr, "[READRETRY] NtReadFile(handle=%p) retry: offset=%lld len=%lu -> got=%lld errno=%d (%s)%s%s\n",
+                        FileHandle, off, (unsigned long)Length,
+                        (long long)n2, e2, (n2 < 0) ? strerror(e2) : "-",
+                        path ? " path=" : "", path ? path : "");
+                free(scratch);
+            } else {
+                fprintf(stderr, "[READRETRY] NtReadFile(handle=%p) retry skipped: scratch alloc failed (len=%lu)\n",
+                        FileHandle, (unsigned long)Length);
+            }
+        }
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
         IoStatusBlock->Information = 0;
         return STATUS_UNSUCCESSFUL;
