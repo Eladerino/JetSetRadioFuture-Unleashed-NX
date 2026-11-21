@@ -1416,6 +1416,7 @@ static void convert_attrs(uint16_t present, uint16_t direct, uint32_t first, uin
 static void describe_state(Nv2aRawBatch *rb)
 {
     uint32_t stage;
+    plancount_draw();
 
     rb->regs = s_reg;
     rb->vp_program = (const uint32_t (*)[4])s_vp.prog;
@@ -2274,6 +2275,166 @@ int nv2a_pb_exec_rest_top(uint32_t method[], uint32_t words[], int max)
     return n;
 }
 
+/* RECOMP_PB_PLANCOUNT: step-0 counting proof for the prepared-plans
+ * design (PREPARED-PLANS-DESIGN.md section 7 step 0). Additive
+ * counters only: they read executor state, they never store to it,
+ * and no store, call or branch outcome in the executor changes with
+ * them on or off. Per admitted class (DESIGN section 2.1) the words/f
+ * summed over ALL its methods (not the rest_top top 6); exec_method
+ * calls/f; for admitted methods the fraction of calls whose param
+ * equals the current shadow value; and the P2 epoch-bust rate per draw
+ * (key-input writes that would bust the section 2.2 key, per
+ * describe_state call, plus the share of draws whose key moved).
+ * Gated by RECOMP_PB_PLANCOUNT, house pattern (nv2a_perf_switch:
+ * default on, =0 off). Lab-only build; the flight options set it
+ * explicitly. */
+#define PLANCOUNT_C_RS         1u  /* render-state words (DESIGN 2.1) */
+#define PLANCOUNT_C_SURF_STORE 2u  /* surface stores: pitch, colour offset, clear value */
+#define PLANCOUNT_C_SURF_CLIP  4u  /* surface clip trio: clip h/v, format */
+#define PLANCOUNT_C_TEX0       8u  /* texture field methods, stage 0 */
+#define PLANCOUNT_C_TEX13      16u /* same five field methods, stages 1-3 (info only) */
+#define PLANCOUNT_C_KEY        32u /* P2 key input (DESIGN 2.2) */
+
+static int plancount_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = nv2a_perf_switch("RECOMP_PB_PLANCOUNT");
+    return on;
+}
+
+int nv2a_plancount_on(void)
+{
+    return plancount_on();
+}
+
+static uint8_t s_pc_class[0x2000 / 4];
+static int s_pc_class_init;
+
+static void plancount_class_init(void)
+{
+    /* DESIGN 2.1 whitelist, by method number. Render-state is
+     * capture_render_state's set minus 0x0214 (zeta offset: its body
+     * resolves through dma_resolve, not a pure function of param, so
+     * it is NOT admitted -- but it IS a P2 key input, below). */
+    static const uint16_t rs[] = { 0x0300, 0x0304, 0x0308, 0x030C, 0x033C,
+        0x0340, 0x0344, 0x0348, 0x034C, 0x0350, 0x0354, 0x0358, 0x035C,
+        0x039C, 0x03A0, 0x0394, 0x0398, 0x1D8C };
+    static const uint16_t surf_store[] = { 0x020C, 0x0210, 0x1D90 };
+    static const uint16_t surf_clip[] = { 0x0200, 0x0204, 0x0208 };
+    static const uint16_t tex0[] = { 0x1B00, 0x1B04, 0x1B08, 0x1B10, 0x1B1C };
+    uint32_t i, s;
+
+    if (s_pc_class_init)
+        return;
+    s_pc_class_init = 1;
+    for (i = 0; i < sizeof rs / sizeof rs[0]; i++)
+        s_pc_class[rs[i] / 4] |= PLANCOUNT_C_RS;
+    for (i = 0; i < sizeof surf_store / sizeof surf_store[0]; i++)
+        s_pc_class[surf_store[i] / 4] |= PLANCOUNT_C_SURF_STORE;
+    for (i = 0; i < sizeof surf_clip / sizeof surf_clip[0]; i++)
+        s_pc_class[surf_clip[i] / 4] |= PLANCOUNT_C_SURF_CLIP;
+    for (i = 0; i < sizeof tex0 / sizeof tex0[0]; i++)
+        s_pc_class[tex0[i] / 4] |= PLANCOUNT_C_TEX0;
+    for (s = 1; s < 4; s++)
+        for (i = 0; i < sizeof tex0 / sizeof tex0[0]; i++)
+            s_pc_class[(tex0[i] + 0x40 * s) / 4] |= PLANCOUNT_C_TEX13;
+    /* P2 key (DESIGN 2.2): surface fields incl. zeta, plus the texture
+     * shadow words describe_state reads (offset + palette, all stages).
+     * Clear value (0x1D90) is a surface store for P1 but NOT a key
+     * input: describe_state does not read it. */
+    s_pc_class[0x0200 / 4] |= PLANCOUNT_C_KEY;
+    s_pc_class[0x0204 / 4] |= PLANCOUNT_C_KEY;
+    s_pc_class[0x0208 / 4] |= PLANCOUNT_C_KEY;
+    s_pc_class[0x020C / 4] |= PLANCOUNT_C_KEY;
+    s_pc_class[0x0210 / 4] |= PLANCOUNT_C_KEY;
+    s_pc_class[0x0214 / 4] |= PLANCOUNT_C_KEY;
+    for (s = 0; s < 4; s++) {
+        s_pc_class[(0x1B00 + 0x40 * s) / 4] |= PLANCOUNT_C_KEY;
+        s_pc_class[(0x1B20 + 0x40 * s) / 4] |= PLANCOUNT_C_KEY;
+    }
+}
+
+/* Accumulated since the last [plan-count] read; the reader in
+ * nv2a_dk_perf takes deltas the same way it does for s_ws. Word-class
+ * index: 0 RS, 1 SURF_STORE, 2 SURF_CLIP, 3 TEX0, 4 TEX13. */
+static struct {
+    uint64_t exec_calls;
+    uint64_t words[5];
+    uint64_t same[5];    /* of words[]: param == shadow at entry */
+    uint64_t key_writes; /* P2-key method calls */
+    uint64_t draws;      /* describe_state calls */
+    uint64_t bust_draws; /* draws whose key moved since the previous draw */
+} s_pc;
+static int s_pc_key_moved; /* a key write since the last describe_state */
+
+/* Count one exec_method call. Reads only: the class table and the
+ * shadow word the call is about to compare against (the same word
+ * shadow_write compares, so param == shadow here is exactly the
+ * elision shadow_write would take). */
+static inline void plancount_note(uint32_t subch, uint32_t method, uint32_t param)
+{
+    uint32_t cls;
+    int w;
+
+    if (!plancount_on())
+        return;
+    plancount_class_init();
+    s_pc.exec_calls++;
+    if (subch != 0 || method >= 0x2000u)
+        return;
+    cls = s_pc_class[method / 4];
+    if (!cls)
+        return;
+    if (cls & PLANCOUNT_C_KEY) {
+        s_pc.key_writes++;
+        s_pc_key_moved = 1;
+    }
+    if (cls & PLANCOUNT_C_RS)
+        w = 0;
+    else if (cls & PLANCOUNT_C_SURF_STORE)
+        w = 1;
+    else if (cls & PLANCOUNT_C_SURF_CLIP)
+        w = 2;
+    else if (cls & PLANCOUNT_C_TEX0)
+        w = 3;
+    else if (cls & PLANCOUNT_C_TEX13)
+        w = 4;
+    else
+        return; /* KEY-only (zeta, palette): counted above, no word class */
+    s_pc.words[w]++;
+    if (param == s_reg[(method & 0x1FFCu) / 4])
+        s_pc.same[w]++;
+}
+
+/* Count one describe_state call (one draw's described state). */
+static inline void plancount_draw(void)
+{
+    if (!plancount_on())
+        return;
+    s_pc.draws++;
+    if (s_pc_key_moved) {
+        s_pc.bust_draws++;
+        s_pc_key_moved = 0;
+    }
+}
+
+/* out: exec_calls, words[5], same[5], key_writes, draws, bust_draws. */
+void nv2a_pb_exec_plancount(uint64_t out[14])
+{
+    int i;
+
+    out[0] = s_pc.exec_calls;
+    for (i = 0; i < 5; i++) {
+        out[1 + i] = s_pc.words[i];
+        out[6 + i] = s_pc.same[i];
+    }
+    out[11] = s_pc.key_writes;
+    out[12] = s_pc.draws;
+    out[13] = s_pc.bust_draws;
+}
+
 /* The shadow is the 3D class's register file: methods to the other
  * subchannels (2D surfaces, blits) share its offsets and must not land in
  * it. NV062's SET_OFFSET_SOURCE is 0x0308 = SET_CULL_FACE_ENABLE: a blit
@@ -2391,6 +2552,7 @@ static void trap_deliver(uint32_t subch, uint32_t method, uint32_t param)
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
+    plancount_note(subch, method, param);
 
     /* The GPU semaphore methods (subchannel 0), taken before everything:
      * they must never fall into the s_plain shortcut below, which discards

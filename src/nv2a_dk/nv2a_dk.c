@@ -5904,6 +5904,53 @@ void nv2a_dk_perf(char *buf, size_t n, double secs)
         }
     }
     {
+        /* RECOMP_PB_PLANCOUNT (prepared-plans step 0): the admitted-class
+         * word counts per frame, the same-value share per class, and the
+         * P2 epoch-bust rate per draw, over this same window. W is the
+         * admitted sum (render-state + surface stores + surface clip +
+         * texture stage 0); tex13 is the same five texture field methods
+         * at stages 1-3, informational only, never admitted. proj is
+         * W x 40 ns, the step-0 gate figure (needs >= 500 us/f). The
+         * counting boot is counting-only: never pooled as a measurement
+         * boot. Printed only with the key set. */
+        extern int nv2a_plancount_on(void);
+        extern void nv2a_pb_exec_plancount(uint64_t out[14]);
+        static uint64_t last_pc[14];
+        if (nv2a_plancount_on()) {
+            uint64_t pc[14], dpc[14];
+            double w_rs, w_ss, w_sc, w_t0, w_t13, w_all;
+            size_t at = strlen(buf);
+            int i3;
+            nv2a_pb_exec_plancount(pc);
+            for (i3 = 0; i3 < 14; i3++) {
+                dpc[i3] = pc[i3] - last_pc[i3];
+                last_pc[i3] = pc[i3];
+            }
+            w_rs = (double)dpc[1] / f;
+            w_ss = (double)dpc[2] / f;
+            w_sc = (double)dpc[3] / f;
+            w_t0 = (double)dpc[4] / f;
+            w_t13 = (double)dpc[5] / f;
+            w_all = w_rs + w_ss + w_sc + w_t0;
+            if (at + 450 < n)
+                at += (size_t)snprintf(buf + at, n - at,
+                         "\n[plan-count] exec %.0f/f; rs %.0f/f same %.1f%%;"
+                         " surf_store %.0f/f same %.1f%%; surf_clip %.0f/f same %.1f%%;"
+                         " tex0 %.0f/f same %.1f%%; tex13 %.0f/f;"
+                         " W %.0f/f proj %.0f us/f;"
+                         " key %.0f/f draws %.0f/f busts/draw %.2f bust_draws %.1f%%",
+                         (double)dpc[0] / f,
+                         w_rs, dpc[1] ? 100.0 * dpc[6] / dpc[1] : 0.0,
+                         w_ss, dpc[2] ? 100.0 * dpc[7] / dpc[2] : 0.0,
+                         w_sc, dpc[3] ? 100.0 * dpc[8] / dpc[3] : 0.0,
+                         w_t0, dpc[4] ? 100.0 * dpc[9] / dpc[4] : 0.0,
+                         w_t13, w_all, w_all * 0.04,
+                         (double)dpc[11] / f, (double)dpc[12] / f,
+                         dpc[12] ? (double)dpc[11] / dpc[12] : 0.0,
+                         dpc[12] ? 100.0 * dpc[13] / dpc[12] : 0.0);
+        }
+    }
+    {
         /* Which methods "the rest" is: the slow path's words, by method. */
         uint32_t m[6], c[6];
         int k, nt = nv2a_pb_exec_rest_top(m, c, 6);
