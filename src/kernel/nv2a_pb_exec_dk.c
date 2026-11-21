@@ -1413,6 +1413,10 @@ static void convert_attrs(uint16_t present, uint16_t direct, uint32_t first, uin
 
 /* The state half of the batch: shadow, programs, surface, transform,
  * texture addresses, the constants that changed since the last batch. */
+/* Forward: defined with the other plancount counters below (after
+ * rest_top); describe_state calls it from above. */
+static inline void plancount_draw(void);
+
 static void describe_state(Nv2aRawBatch *rb)
 {
     uint32_t stage;
