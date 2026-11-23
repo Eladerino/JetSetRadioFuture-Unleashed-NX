@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_perf_defaults.h"
+#include "nv2a_walksplit.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -535,6 +536,89 @@ static inline uint32_t pb_word(const uint8_t *mem, uint32_t va)
 static int s_in_sub;
 static uint32_t pb_walk_sub(uint32_t target_va);
 
+/* RECOMP_WALKSPLIT (nv2a_walksplit.h): the state, the walk's begin and
+ * end, and the report. */
+int g_ws_level = -1;
+__thread int g_ws_sp;
+__thread int g_ws_stack[WS_DEPTH];
+__thread uint64_t g_ws_last;
+volatile uint64_t g_ws_acc[WS_N];
+volatile uint64_t g_ws_bounds;
+static volatile uint64_t s_ws_walks;
+static double s_ws_tick_ns = 1.0, s_ws_bound_ns;
+
+void nv2a_ws_walk_begin(void)
+{
+    if (__builtin_expect(g_ws_level < 0, 0)) {
+        const char *e = getenv("RECOMP_WALKSPLIT");
+        int lv = e ? atoi(e) : 0;
+        if (lv > 0) {
+            /* What one boundary costs: a clock read and the charge. */
+            uint64_t t0, t1;
+            int i;
+#if defined(__SWITCH__) && defined(__aarch64__)
+            s_ws_tick_ns = 1e9 / 19200000.0;
+#endif
+            t0 = ws_tick();
+            for (i = 0; i < 4096; i++) (void)ws_tick();
+            t1 = ws_tick();
+            s_ws_bound_ns = (double)(t1 - t0) * s_ws_tick_ns / 4096.0;
+            fprintf(stderr, "[WALKSPLIT] level %d: one clock read %.0f ns\n",
+                    lv > 2 ? 2 : lv, s_ws_bound_ns);
+        }
+        g_ws_level = lv > 2 ? 2 : lv;
+    }
+    if (g_ws_level <= 0) return;
+    g_ws_stack[0] = WS_WALK;
+    g_ws_sp = 1;
+    g_ws_last = ws_tick();
+}
+
+void nv2a_ws_walk_end(void)
+{
+    if (g_ws_level <= 0 || g_ws_sp <= 0) return;
+    ws_charge(ws_tick());
+    g_ws_sp = 0;
+    s_ws_walks++;
+}
+
+/* One line for the [perf] report over the same window, as ms per frame.
+ * Reads the executor's counters without stopping it: each is one aligned
+ * 64-bit word, and the deltas are taken against this function's own
+ * previous copy, so nothing is reset from this thread. */
+int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
+{
+    static uint64_t last[WS_N], last_bounds, last_walks;
+    uint64_t now[WS_N], bounds = g_ws_bounds, walks = s_ws_walks, tot = 0;
+    double f = frames > 0 ? frames : 1.0, k, d[WS_N];
+    int i;
+    if (g_ws_level <= 0 || !n) return 0;
+    k = s_ws_tick_ns / 1e6 / f;
+    for (i = 0; i < WS_N; i++) {
+        now[i] = g_ws_acc[i];
+        d[i] = (double)(now[i] - last[i]) * k;
+        tot += now[i] - last[i];
+        last[i] = now[i];
+    }
+    i = snprintf(buf, n,
+                 "[perf] walk split (RECOMP_WALKSPLIT=%d): %.2f ms/frame in %.0f walks/frame ="
+                 " decode %.2f, eager poll %.2f, ring copy %.2f, fence check %.2f,"
+                 " method runs %.2f, index runs %.2f, single methods %.2f,"
+                 " waits (ring full %.2f, frames ahead %.2f, sync %.2f, idle %.2f),"
+                 " log lines %.2f, rest of walk %.2f; %.0f boundaries/frame at %.0f ns"
+                 " (probe ~%.2f ms/frame)",
+                 g_ws_level, (double)tot * k, (double)(walks - last_walks) / f,
+                 d[WS_DECODE], d[WS_POLL], d[WS_SNAP], d[WS_FENCE],
+                 d[WS_RUN], d[WS_IDX], d[WS_METHOD],
+                 d[WS_WAIT_ROOM], d[WS_WAIT_FLIPS], d[WS_WAIT_SYNC], d[WS_WAIT_ALL],
+                 d[WS_REPORT], d[WS_WALK],
+                 (double)(bounds - last_bounds) / f, s_ws_bound_ns,
+                 (double)(bounds - last_bounds) / f * s_ws_bound_ns / 1e6);
+    last_bounds = bounds;
+    last_walks = walks;
+    return i;
+}
+
 /* Where the most recent scan stopped short, and the word that stopped
  * it (a jump): read by nv2a_pb_walk_range in the same moment, on the
  * one thread that walks. A scan that reaches its end leaves these
@@ -575,6 +659,7 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
      * hundreds of methods.
      */
     { extern void nv2a_pb_time_begin(void); nv2a_pb_time_begin(); }
+    ws_push(1, WS_DECODE);
     if (end_va - start_va > 0x400000u)        /* a sane single-frame bound */
         end_va = start_va + 0x400000u;
     /* Never past the end of RAM's contiguous view: a walk that has lost its
@@ -589,8 +674,10 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
      * a call target or a jump's landing past the head window may not be.
      * Cover the range this walk is about to read before it reads it. */
     if (start_va >= 0x80000000u && end_va > start_va) {
+        ws_push(1, WS_SNAP);
         end_va = snap_tail_clamp(start_va, end_va);
         snap_ensure(start_va, end_va);
+        ws_pop(1);
     }
 
     while (va < end_va && words < 0x100000u) {
@@ -603,7 +690,9 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
          * 8192 words: 12-15% of the game thread in that wait). */
         if (s_pb_poll && words - polled >= 1024u) {
             polled = words;
+            ws_push(1, WS_POLL);
             s_pb_poll();
+            ws_pop(1);
         }
         w = pb_word(mem, va);
         va += 4;
@@ -675,7 +764,11 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                         memcpy(buf, mem + va, (size_t)n * 4);
                     else
                         for (uint32_t i = 0; i < n; i++) buf[i] = pb_word(mem, va + i * 4);
-                    if (nv2a_pb_exec_indices(subch, method, run, n)) {
+                    int took;
+                    ws_push(2, WS_IDX);
+                    took = nv2a_pb_exec_indices(subch, method, run, n);
+                    ws_pop(2);
+                    if (took) {
                         va += n * 4;
                         words += n;
                         continue;
@@ -708,6 +801,7 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 uint32_t n = count;
                 int has_fence = 0;
                 if (n > (end_va - va) / 4) n = (end_va - va) / 4;
+                ws_push(2, WS_FENCE);
                 if (fencescan_on() && !s_scan_enabled)
                     has_fence = pb_run_has_fence(method, noninc, n);
                 else
@@ -716,16 +810,20 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                         if (s_scan_enabled) note(subch, m);
                         if (m == 0x1D70u) has_fence = 1;
                     }
+                ws_pop(2);
                 if (n && !has_fence) {
                     extern void nv2a_pb_exec_run(uint32_t, uint32_t, int,
                                                  const uint32_t *, uint32_t);
+                    ws_push(2, WS_RUN);
                     nv2a_pb_exec_run(subch, method, noninc, params, n);
+                    ws_pop(2);
                     va += n * 4;
                     words += n;
                     continue;
                 }
             }
 #endif
+            ws_push(2, WS_METHOD);
             for (uint32_t i = 0; i < count && va < end_va; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 /* The inventory is only ever printed under RECOMP_PB_SCAN, so
@@ -742,6 +840,7 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 va += 4;
                 words++;
             }
+            ws_pop(2);
             continue;
         }
         unknown++;
@@ -751,6 +850,7 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+    ws_pop(1);
     { extern void nv2a_pb_time_end(unsigned methods); nv2a_pb_time_end(words); }
     return jump_to;
 }

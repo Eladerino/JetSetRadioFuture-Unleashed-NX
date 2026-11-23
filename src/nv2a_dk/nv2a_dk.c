@@ -5866,6 +5866,17 @@ void nv2a_dk_perf(char *buf, size_t n, double secs)
                 buf[at - 1] = '\0';
         }
     }
+    {
+        /* RECOMP_WALKSPLIT: the walk above, split exclusively. */
+        extern int nv2a_walksplit_report(char *buf, unsigned long n, double frames);
+        size_t at = strlen(buf);
+        if (at + 2 < n) {
+            buf[at++] = '\n';
+            buf[at] = '\0';
+            if (!nv2a_walksplit_report(buf + at, (unsigned long)(n - at), f))
+                buf[at - 1] = '\0';
+        }
+    }
     last_hits = hits;
     last_sleeps = sleeps;
     last_busy = busy;

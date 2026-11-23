@@ -64,6 +64,7 @@
  */
 #include "nv2a_backend.h"
 #include "nv2a_ae16_neon.h"   /* nv2a_u16_rebase (RECOMP_PB_U16IDX) */
+#include "nv2a_walksplit.h"   /* RECOMP_WALKSPLIT: the waits, by reason */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -277,6 +278,7 @@ static void prod_wait(int why, size_t arg)
 
     if (prod_ready(why, arg))
         return;
+    ws_push(1, WS_WAIT_ROOM + why);     /* W_* and WS_WAIT_* share their order */
     q_flush();                          /* the thread can only make what it has */
     t0 = q_ns();
     st_waits[why]++;
@@ -301,6 +303,7 @@ done:
     st_wait_ns[why] += q_ns() - t0;
     if (why == W_FLIPS && flipq_on_q())     /* FLIPQ counter 3 */
         s_flipq_wflips_ns += q_ns() - t0;
+    ws_pop(1);
 }
 
 /* Contiguous room for a record of at most `bound` bytes. */

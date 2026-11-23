@@ -20,6 +20,7 @@
 #include <time.h>
 #include <string.h>
 #include <setjmp.h>
+#include "nv2a_walksplit.h"
 #include <signal.h>
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
@@ -1120,6 +1121,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         frame_counters_tick();
         framebuffer_probe_tick();
         { uint64_t exec_walk_t0 = exec_now_us();
+        nv2a_ws_walk_begin();
 
         /* Which framebuffer the display would be scanning out.
          *
@@ -1249,7 +1251,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      * question the survey answers is about the latter. */
                     if (now_ms - last_report > 10000) {
                         last_report = now_ms;
+                        ws_push(1, WS_REPORT);
                         nv2a_pb_scan_report();
+                        ws_pop(1);
                         reported = 1;
                     }
                 }
@@ -1276,14 +1280,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                  ((char *)regs + NV2A_USER_DMA_GET);
                     if (every < 0) every = getenv("RECOMP_NV2A_TRACE") != NULL;
                     if (every || idle || reported) {
+                        ws_push(1, WS_REPORT);
                         fprintf(stderr, "  [NV2A] DMA_PUT = 0x%08X  DMA_GET = "
                                 "0x%08X%s\n", put, g,
                                 g == put ? "" : "  (GPU behind)");
                         fflush(stderr);
+                        ws_pop(1);
                     }
                 }
             }
         }
+        nv2a_ws_walk_end();
         s_exec_busy_us += exec_now_us() - exec_walk_t0; }
         if (s_nv2a_trace) {
             static uint32_t last_start = 0xFFFFFFFFu;
