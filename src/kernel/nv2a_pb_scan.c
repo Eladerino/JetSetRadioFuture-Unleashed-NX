@@ -570,6 +570,7 @@ void nv2a_ws_walk_begin(void)
             s_ws_bound_ns = (double)(t1 - t0) * s_ws_tick_ns / 4096.0;
             fprintf(stderr, "[WALKSPLIT] level %d: one clock read %.0f ns\n",
                     lv > 2 ? 2 : lv, s_ws_bound_ns);
+            fflush(stderr);
         }
         g_ws_level = lv > 2 ? 2 : lv;
     }

@@ -62,8 +62,13 @@ void nv2a_ws_walk_end(void);
 static inline uint64_t ws_tick(void)
 {
 #if defined(__SWITCH__) && defined(__aarch64__)
-    uint64_t t;                         /* 19.2 MHz, as armGetSystemTick */
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+    /* The physical counter, exactly as libnx's armGetSystemTick reads
+     * it (19.2 MHz). Not cntvct_el0: Horizon does not open the virtual
+     * counter to EL0, so reading it traps and the process dies at the
+     * first walk (hardware, 2026-11-24: both level-1 boots crashed at
+     * the first KickOff). */
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
     return t;
 #else
     struct timespec ts;
