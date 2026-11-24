@@ -5901,18 +5901,28 @@ static void rcam_apply(uint8_t *m, uint32_t cam)
  * puts the target 33 units ahead, toward them, and the eye 66 away; it
  * returns to follow mode 3 when the look ends (0x8B2CF).
  *
- * With the option off, the update below reads 0 in place of +0xE3C and 3
- * in place of a 9 at +0xE58, and puts both back after. Nothing this
- * update calls in those modes reads or writes either (the player's own
- * code does, outside it, and ends a look once +0xE58 is no longer 9), so
- * the spray still happens and the look still ends; only the camera's
- * reading of the requests is masked, for this one call. Only on the
- * camera of the skater the pad moves: a scene's camera, and a scene's
- * scripted look, stay the game's. */
+ * With the option off, the update below reads 3 in place of a 9 at
+ * +0xE58, and puts it back after, so talking to someone no longer turns
+ * the view to face them. The graffiti request (+0xE3C) is left alone:
+ * the camera still enters mode 13 and locks onto the spot, but the eye
+ * is held where it was instead of swinging over to frame it -- see
+ * sub_000A6100 below, which snapshots the working eye (+0x20C) before
+ * the post-update runs and puts it back after, whenever the mode is 13.
+ * The working eye is what sub_000A28B0 copies to the camera's eye
+ * (+0x44) after the post-update, so holding it there holds the
+ * rendered eye too, and the heading is worked out from the held eye.
+ * Holding it in the sub_000A5070 wrapper would not work: sub_000A28B0
+ * runs after the update and overwrites +0x44 from +0x20C. The
+ * snap-back is the game's own: when the spray ends and the mode
+ * returns to 3, the follow enter (sub_000A58E0) puts the smoothed eye
+ * back behind the player. Only on the camera of the skater the pad
+ * moves: a scene's camera, and a scene's scripted look, stay the
+ * game's. */
 #define CHR_GRAFFITI_CAM   0xE3Cu      /* the graffiti camera, asked for (sub_0008D280) */
 #define CHR_CAM_MODE       0xE58u      /* the mode it asks the camera for */
 #define CAM_MODE_FOLLOW    3u          /* follow: what a look goes back to (0x8B2CF) */
 #define CAM_MODE_LOOK      9u          /* look at whoever the player talks to */
+#define CAM_MODE_GRAFFITI  13u         /* graffiti: frames the spot it is spraying */
 #define CHR_DRIVER         0x024u      /* the player manager that built it (sub_00011BD0) */
 #define DRV_CLASS          0x001CD570u /* the player manager's class (sub_000A6980) */
 #define DRV_PAD            0x8ACu      /* its pad's port, or DRV_NO_PAD (sub_000A8370) */
@@ -5966,24 +5976,22 @@ void sub_000A5070(void)
     if (on < 0) on = getenv("JSRF_CAM_LOG") != NULL;
     s_rcam_frames++;
     rcam_restore((uint8_t *)(uintptr_t)m, cam);     /* the game's own eye, for its update */
-    /* The graffiti camera and the talk look-at, masked for this call
-     * when the option is off (see "the graffiti camera, off as an
-     * option" above): +0xE3C read as 0, a mode-9 request read as 3. */
-    uint32_t *gcam = NULL, *look = NULL;
-    uint32_t sprayed = 0;
+    /* The talk look-at, masked for this call when the option is off
+     * (see "the graffiti camera, off as an option" above): a mode-9
+     * request reads as 3, so talking to someone no longer turns the
+     * view to face them. The graffiti request (+0xE3C) is NOT masked
+     * any more: the camera still enters mode 13 and locks onto the
+     * spot, and the eye is held still instead -- see sub_000A6100. */
+    uint32_t *look = NULL;
     if (!cam_graffiti_on() && cam >= 0x10000u && cam + 0x240u < lim) {
         uint32_t who = ((const uint32_t *)(m + cam))[0x24 / 4];
         if (who >= 0x10000u && who + 0x1000u < lim && cam_pad_steered(m, who)) {
-            gcam = (uint32_t *)(uintptr_t)(m + who + CHR_GRAFFITI_CAM);
-            sprayed = *gcam;
-            *gcam = 0;
             look = (uint32_t *)(uintptr_t)(m + who + CHR_CAM_MODE);
             if (*look == CAM_MODE_LOOK) *look = CAM_MODE_FOLLOW;
             else look = NULL;
         }
     }
     sub_000A5070_gen();
-    if (gcam) *gcam = sprayed;
     if (look) *look = CAM_MODE_LOOK;
     if (cam >= 0x10000u && cam + 0x240u < lim)
         s_cam_mode_now = ((const uint32_t *)(m + cam))[0x208 / 4];
@@ -6258,11 +6266,31 @@ void sub_000A6100(void)
     uint32_t cam = g_ecx, who = 0, asked = 0, mode;
     int behind;
     struct camwall *w;
+    /* The graffiti camera, held still (see "the graffiti camera, off as
+     * an option" above): with the option off the camera still enters
+     * mode 13, so the spot stays locked on -- but the working eye is
+     * held where it was, so the view stays behind the player instead of
+     * swinging over to frame the spot. Snapshot before the post-update:
+     * +0x20C still holds last frame's eye, the follow eye on the frame
+     * mode 13 is entered. */
+    float held_eye[3];
+    int hold_eye = 0;
     if (cam >= 0x10000u && cam + 0x240u < lim) {
         who = *(uint32_t *)(m + cam + CAM_FOLLOWS);
         if (who >= 0x10000u && who + 0x1000u < lim) asked = *(uint32_t *)(m + who + CHR_CAM_BEHIND);
     }
+    if (!cam_graffiti_on() && cam >= 0x10000u && cam + 0x240u < lim
+        && ((const uint32_t *)(m + cam))[CAM_MODE / 4] == CAM_MODE_GRAFFITI
+        && who >= 0x10000u && who + 0x1000u < lim && cam_pad_steered(m, who)) {
+        const float *we = (const float *)(m + cam + CAM_EYE);
+        held_eye[0] = we[0]; held_eye[1] = we[1]; held_eye[2] = we[2];
+        hold_eye = 1;
+    }
     sub_000A6100_gen();
+    if (hold_eye && ((const uint32_t *)(m + cam))[CAM_MODE / 4] == CAM_MODE_GRAFFITI) {
+        float *we = (float *)(m + cam + CAM_EYE);
+        we[0] = held_eye[0]; we[1] = held_eye[1]; we[2] = held_eye[2];
+    }
     if (!cam_walls_on()) return;
     if (cam < 0x10000u || cam + 0x240u >= lim) return;
     mode = ((const uint32_t *)(m + cam))[CAM_MODE / 4];

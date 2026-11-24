@@ -709,7 +709,9 @@ static void layout_set_row(intptr_t a, int on) { (void)a; layout_set(on); }
 static int  sw_get(intptr_t a) { return switch_get(&k_sw[a]); }
 static void sw_set(intptr_t a, int on) { (void)on; switch_flip(&k_sw[a]); }
 /* The graffiti camera (and the talk look-at): the game's camera modes
- * 13 and 9, masked in the camera update (port/recomp_manual.c) when off.
+ * 13 and 9. When off, the talk look-at (mode 9) is masked in the camera
+ * update (port/recomp_manual.c); mode 13 still engages, but the eye is
+ * held behind the player instead of swinging to frame the spot.
  * RECOMP_CAM_GRAFFITI in options.txt, exported to the environment by the
  * launcher and set live here; absent or 1 is the game's behaviour, so
  * the row reads ON until a player turns it off. */
@@ -732,7 +734,7 @@ static const DkRow k_controller_rows[] = {
     CHOICE("RIGHT-STICK CAMERA", "Off: the right stick is the game's own (its first-person look). Camera: the stick turns the view and the skater's heading with it, so up on the left stick goes where the camera looks. Tracking: the stick turns the view only; the skater keeps his heading. Applies at once; kept in the settings file.", rcam_get, rcam_set, k_rcam_choices),
     CHECK("CAMERA EASES BACK WHEN RELEASED", "After you let go of the right stick, the view drifts back behind the skater. On by default; turn it off to keep the view where you put it, and the L trigger already resets the turn. Kept in the settings file.", ease_get, ease_set),
     CHECK("CAMERA HOLDS ITS VIEW", "With the ease back on, it only drifts home while the movement stick is also untouched: pan, let go of the right stick and keep skating, and the view stays where you put it. Off by default; turn it on to hold the view while you skate. Kept in the settings file.", hold_get, hold_set),
-    CHECK("GRAFFITI CAMERA", "On, as on the Xbox: spraying graffiti cuts the camera to frame the spot, then snaps it back behind you, and talking to someone turns the view to face them. Off: the camera stays behind your skater for both. Applies at once; kept in options.txt.", grafcam_get, grafcam_set),
+    CHECK("GRAFFITI CAMERA", "On, as on the Xbox: spraying graffiti cuts the camera to frame the spot, then snaps it back behind you, and talking to someone turns the view to face them. Off: the camera stays behind your skater but still turns to face a graffiti spot while you spray it; talking to someone no longer turns the view to face them. Applies at once; kept in options.txt.", grafcam_get, grafcam_set),
     /* CAMERA WALLS row hidden for this release (Brandon, Nov 11): with
      * RECOMP_CAM_WALLS=1 the game crashes in gameplay (data abort in
      * view_corner); the row returns once that is diagnosed. The feature
