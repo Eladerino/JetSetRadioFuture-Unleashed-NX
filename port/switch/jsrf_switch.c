@@ -552,6 +552,7 @@ static const char *const k_env[][2] = {
  * (presence) is left unset by 0, not set to "0". */
 static const struct { const char *name, *var; int presence; } k_opts[] = {
     { "widescreen",   "RECOMP_WIDESCREEN",   0 },
+    { "stretch",      "JSRF_WIDE_STRETCH",   0 },
     { "scale",        JSRF_SCALE_ENV,          0 },
     { "aniso",        "RECOMP_GL_ANISO",     0 },
     { "fps",          "RECOMP_FPS",          0 },

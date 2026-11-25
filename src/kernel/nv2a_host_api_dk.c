@@ -94,21 +94,29 @@ static volatile int g_wide_scene = 1;
 
 void nv2a_set_wide_scene(int on) { g_wide_scene = on ? 1 : 0; }
 
-/* The stretch look merged into widescreen (2026-11-15): there is one
- * display mode now -- widescreen on presents the untouched 4:3 picture
- * filling the screen, and the guest-side widening never runs. This
- * function used to latch JSRF_WIDE_STRETCH from the environment once,
- * with no setter anywhere, so after a boot with the line set, the
- * guest side disagreed with the presenter for the whole session
- * (issue #4's "didn't show as off"). Its answer now follows the
- * merged widescreen state live, through the same state the menu's
- * row drives, which makes nv2a_wide_scene() false under every option
- * combination by construction. JSRF_WIDE_STRETCH itself survives
- * only as the migration input read in nv2a_widescreen() above. */
-static int nv2a_wide_stretch(void)
+/* The stretch look is a state of its own again (2026-11-24, WIDE5 step 1):
+ * the Nov 15 merge folded it into widescreen, which made nv2a_wide_scene()
+ * false under every option combination by construction and killed the
+ * guest-side widening. Three modes now, all through the existing pieces:
+ * widescreen off is 4:3 letterbox; on with stretch on is the shipped
+ * stretch fill; on with stretch off is true wide (the guest widens the
+ * camera and present() un-squeezes). Stretch defaults ON -- the shipped
+ * behaviour -- and is latched once from JSRF_WIDE_STRETCH (options.txt's
+ * `stretch=` line, mapped by the Switch loader); the menu writes it live
+ * via nv2a_set_wide_stretch(). A pre-merge JSRF_WIDE_STRETCH=1 line still
+ * reads as widescreen on through the migration in nv2a_widescreen(). */
+static int g_wide_stretch = -1;
+
+int nv2a_wide_stretch(void)
 {
-    return nv2a_widescreen();
+    if (g_wide_stretch < 0) {
+        const char *v = getenv("JSRF_WIDE_STRETCH");
+        g_wide_stretch = !(v && atoi(v) == 0);
+    }
+    return g_wide_stretch;
 }
+
+void nv2a_set_wide_stretch(int on) { g_wide_stretch = on ? 1 : 0; }
 
 int nv2a_wide_scene(void)
 {
