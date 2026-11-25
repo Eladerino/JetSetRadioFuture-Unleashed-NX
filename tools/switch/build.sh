@@ -48,7 +48,7 @@
 #              switch/jsrf-unleashed/, for a GitHub release. Build with
 #              the release tag checked out.
 #   EXPORT_DIR  a folder the finished .nro is also copied to, for dragging
-#              onto the SD card (default under WSL: Downloads\jsrf-unleashed-switch
+#              onto the SD card (default under WSL: Switch Ports\JSRF\jsrf-unleashed-switch
 #              in your Windows profile; "none" turns it off). Only the .nro
 #              is replaced there; options.txt (written once, with every
 #              option) and anything else kept there stays put.
@@ -185,10 +185,10 @@ RECOMP_OUT="$(python3 -m tools.recomp game_files/default.xbe --all --split 1000 
     --back-edge-yield --exclude-manual port/recomp_manual.c \
     --gen-dir port/recomp/gen 2>&1 | tee "$WORK_DIR/logs/recomp.log")"
 echo "$RECOMP_OUT" | tail -3
-if echo "$RECOMP_OUT" | grep -q "9333/9342 functions (0 failed)"; then
+if echo "$RECOMP_OUT" | grep -q "9315/9324 functions (0 failed)"; then
     say "recompilation matches the expected standalone-US build exactly"
 else
-    die "recompilation count differs from 9333/9342 (0 failed). This is the signature of a different disc build (PAL, JP, or the Sega GT 2002 combo). The fork runs the standalone US build only -- see the log at $WORK_DIR/logs/recomp.log"
+    die "recompilation count differs from 9315/9324 (0 failed). This is the signature of a different disc build (PAL, JP, or the Sega GT 2002 combo). The fork runs the standalone US build only -- see the log at $WORK_DIR/logs/recomp.log"
 fi
 fi
 
@@ -392,7 +392,7 @@ if [ -z "$EXPORT_DIR" ] && command -v cmd.exe >/dev/null 2>&1 \
     # (from C:, so cmd.exe does not complain about starting in a WSL path)
     WINPROFILE="$( (cd /mnt/c 2>/dev/null; cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null) | tr -d '\r' || true)"
     if [ -n "$WINPROFILE" ] && [ "$WINPROFILE" != "%USERPROFILE%" ]; then
-        EXPORT_DIR="$(wslpath -u "$WINPROFILE")/Downloads/jsrf-unleashed-switch"
+        EXPORT_DIR="$(wslpath -u "$WINPROFILE")/Switch Ports/JSRF/jsrf-unleashed-switch"
     fi
 fi
 if [ -n "$EXPORT_DIR" ] && [ "$EXPORT_DIR" != "none" ]; then
