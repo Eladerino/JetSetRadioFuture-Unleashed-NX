@@ -76,6 +76,7 @@ static inline void ws_charge(uint64_t now)
 {
     int top = g_ws_sp - 1;
     if (top >= WS_DEPTH) top = WS_DEPTH - 1;
+    if (top < 0) return;                /* step (b): never index with top == -1 */
     g_ws_acc[g_ws_stack[top]] += now - g_ws_last;
     g_ws_last = now;
     g_ws_bounds++;

@@ -549,6 +549,11 @@ static double s_ws_tick_ns = 1.0, s_ws_bound_ns;
 
 void nv2a_ws_walk_begin(void)
 {
+    /* Step (b): skip lap 1 entirely. The first KickOff's scan runs
+     * uninstrumented; the instrument engages from the second lap, once
+     * the executor has completed one walk. */
+    static int armed = 0;
+    if (!armed) { armed = 1; return; }
     if (__builtin_expect(g_ws_level < 0, 0)) {
         const char *e = getenv("RECOMP_WALKSPLIT");
         int lv = e ? atoi(e) : 0;
