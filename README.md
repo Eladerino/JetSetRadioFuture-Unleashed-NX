@@ -6,6 +6,8 @@
 
 **This is the Nintendo Switch port of JSRF Unleashed, created by JuMatt. The original project lives at https://github.com/JuMatt/JetSetRadioFuture-Unleashed. This repository is the Switch port of it, and everything here builds on his work.**
 
+This page describes the current main branch, after the v0.5.6 release.
+
 JSRF Unleashed NX runs the JSRF Unleashed recomp as a homebrew `.nro` on a
 modded Nintendo Switch running Atmosphère, launched through title takeover.
 It boots and plays on real hardware. It needs the files from your own copy of
@@ -15,9 +17,11 @@ or in the release downloads.
 **It boots and plays.** Logos, title, saving and loading, character
 select and gameplay all work on real hardware. At stock clocks
 (CPU 1020 / GPU 384 / memory 1331 MHz), the heaviest route we
-measure, the 99th Street tower patrol, runs at 36 to 38 steps/s
-with the current build, up from 25.5 before the November
-optimisation work, and lighter areas hold the game's 60 fps cap.
+measure, the 99th Street tower patrol, ran at 36 to 38 steps a
+second in our last full measurement (v0.5.5 base), and lighter
+areas hold the game's 60 frames a second cap. A step is one
+guest simulation step, so steps a second is the frame rate on
+the patrol.
 It has not been played from start to finish, so later areas should
 be expected to have bugs. The port's status and open issues are kept in the
 [Switch port notes](docs/switch-port.md), and how it is
@@ -69,7 +73,7 @@ from your own copy of the game.
   unpack, and expect that first launch to take a few minutes while
   it works through the disc; later launches start straight away). The `.nro` is the engine and the
   recompiled code only; every texture, model, song and video comes
-  from your copy. Saves live in `game/UDATA`, as on an Xbox; copy
+  from your copy. Saves live in the `save/` folder beside the .nro; copy
   that folder to back them up.
 - **Updating:** replace the `jsrf-unleashed.nro` file with the new
   one. Nothing else needs to change unless the release notes say
@@ -87,12 +91,12 @@ from your own copy of the game.
   build from a clone of this repository, on Linux or WSL2: installs
   devkitPro if it is missing,
   recompiles from a disc image or an extracted folder, checks the
-  result is the standalone US build (9333 of 9342 functions), builds
+  result is the standalone US build (9315 of 9324 functions), builds
   the engine and lays out a folder to copy to
   `sdmc:/switch/jsrf-unleashed/`. To reproduce the shipped generated
-  code exactly, the build runs in two passes with the standard regen
-  chain ([`tools/regen/README.md`](tools/regen/README.md), passes 1
-  to 3) applied to `port/recomp/gen` between them; `SKIP_RECOMP=1`
+  code exactly, run the standard regen chain (passes 1 to 3 in
+  [`tools/regen/README.md`](tools/regen/README.md)) over
+  `port/recomp/gen` after the recompile step; `SKIP_RECOMP=1`
   then reuses the generated code for engine-only rebuilds.
 - **Settings live in two files** beside the `.nro`. The in-game
   menu's choices are kept in the `settings` file and survive
@@ -139,14 +143,10 @@ from your own copy of the game.
   starts with (your save is not touched).
 - **Performance and overclocking:** the recommended settings are the
   shipped defaults (render scale 1x, post-processing off, anisotropic
-  filtering 4x, shadow volumes drawn, the 60 fps cap, every
-  diagnostic and the run log off). On this build the whole
-  post-processing stack at its maximum measured the same as off,
-  inside measurement noise, so those settings are a matter of taste;
-  render scale above 1x is the setting that costs.
-  The patrol figures above are at stock clocks; the near-60 area
-  figures are from the console heavily
-  overclocked, well past Nintendo's stock clocks (CPU 1020 MHz,
+  filtering 4x, the 60 fps cap, every diagnostic and the run log off).
+  The post-processing settings are a matter of taste; render scale
+  above 1x is the setting that costs.
+  The patrol figures above are at stock clocks (CPU 1020 MHz,
   GPU 384 MHz handheld and 768 MHz docked, memory 1331 MHz
   handheld and 1600 MHz docked). **Overclocking is optional and at your
   own risk:** it makes the console run hotter, drains the battery
@@ -218,7 +218,7 @@ you own.
 | iPhone and iPad, iOS 15 or later (iPhone XS or newer recommended) | [JSRF-Unleashed-iOS.ipa](https://github.com/JuMatt/JetSetRadioFuture-Unleashed/releases/latest/download/JSRF-Unleashed-iOS.ipa) — less tested on iPads |
 | Windows 10 or 11, 64-bit | [JSRF-Unleashed-windows-x86_64.zip](https://github.com/JuMatt/JetSetRadioFuture-Unleashed/releases/latest/download/JSRF-Unleashed-windows-x86_64.zip) — tested under Wine |
 | Android 10 or later, 64-bit, Snapdragon 8 Gen 1 or newer | [JSRF-Unleashed-android-arm64.apk](https://github.com/JuMatt/JetSetRadioFuture-Unleashed/releases/latest/download/JSRF-Unleashed-android-arm64.apk) — tested in the Android emulator |
-| Nintendo Switch, Atmosphère (this fork) | [Latest Switch release](https://github.com/Eladerino/JetSetRadioFuture-Unleashed-NX/releases/latest) — download the `jsrf-unleashed-<version>-switch.zip` file on that page: the `.nro`, the settings file and an empty `game/` folder; see [Nintendo Switch (this fork)](#nintendo-switch-this-fork) above |
+| Nintendo Switch, Atmosphère (this fork) | [Latest Switch release](https://github.com/Eladerino/JetSetRadioFuture-Unleashed-NX/releases/latest) — download the `jsrf-unleashed-<version>-switch.zip` file on that page: the `.nro`, the settings file and an empty `game/` folder; see [Nintendo Switch (this fork)](#nintendo-switch-port) above |
 
 Every version is on the [Releases](https://github.com/JuMatt/JetSetRadioFuture-Unleashed/releases) page; what changed is in the [changelog](CHANGELOG.md).
 
