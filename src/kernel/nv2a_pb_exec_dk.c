@@ -730,6 +730,10 @@ static uint32_t surface_bpp(void)
 static const Nv2aBackend *s_backend;
 volatile uint32_t g_pb_fence_word, g_pb_fence_val, g_pb_fence_at;
 volatile unsigned long g_pb_fence_n;
+/* Told each fence value as the walk writes it, when set: the draw census
+ * (port/draw_census.c, JSRF_DRAW_CENSUS builds only) times D3D's waits by
+ * it. NULL in every other build: one test a fence. */
+void (*volatile g_pb_fence_hook)(uint32_t value);
 
 void nv2a_backend_register(const Nv2aBackend *backend)
 {
@@ -2313,6 +2317,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     g_pb_fence_val = param;
                     g_pb_fence_at = g_pb_cmd_va;
                     __atomic_store_n(&g_pb_fence_n, g_pb_fence_n + 1, __ATOMIC_RELEASE);
+                    if (g_pb_fence_hook)
+                        g_pb_fence_hook(param);
                 }
             }
         }

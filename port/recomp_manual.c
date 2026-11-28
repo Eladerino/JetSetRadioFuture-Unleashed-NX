@@ -3431,7 +3431,20 @@ static void fence_log(uint32_t from, uint32_t ecx, uint32_t at, uint32_t dist)
 }
 extern void xbox_nv2a_swm_stats(unsigned long *, unsigned long *);
 extern int xbox_nv2a_swm_in_flight(void);
+/* The draw census (port/draw_census.c, JSRF_DRAW_CENSUS builds only) sets
+ * this to hear every answer: who asked, the real distance, and what D3D was
+ * told after the clamps below. NULL in every other build. */
+void (*volatile g_d3d_told_hook)(uint32_t from, uint32_t real, uint32_t told);
+static uint32_t s_told_real;
+static void sub_001910E0_answer(void);
 void sub_001910E0(void)
+{
+    uint32_t from = GARG(0);
+    sub_001910E0_answer();
+    if (g_d3d_told_hook)
+        g_d3d_told_hook(from, s_told_real, g_eax);
+}
+static void sub_001910E0_answer(void)
 {
     static int force = -1, spin = -1, spin_log = -1;
     uint32_t from = GARG(0);
@@ -3449,6 +3462,7 @@ void sub_001910E0(void)
     }
     uint32_t at_dev = g_ecx, at_fence = g_edx;   /* JSRF_FENCE_LOG */
     sub_001910E0_gen();
+    s_told_real = g_eax;
     fence_log(from, at_dev, at_fence, g_eax);
     /* JSRF_SPIN_LOG=1 (options.txt, with fast_gpu=1): once a second while
      * the make-space caller keeps asking, say what it is actually told --

@@ -219,6 +219,17 @@ file(GLOB JSRF_GEN_SOURCES CONFIGURE_DEPENDS "${JSRF_GEN_DIR}/*.c")
 # by hand. Files that need nothing are compiled where they are.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/recomp_manual.c" _jsrf_wrap_lines
      REGEX "^extern void sub_[0-9A-Fa-f]+_gen\\(void\\);")
+# The draw census (draw_census.c): a test build's instrument, off unless
+# JSRF_DRAW_CENSUS=ON. It wraps generated functions the same way, so its
+# wraps are read too when it is built, and only then.
+option(JSRF_DRAW_CENSUS "Build port/draw_census.c (JSRF_DRAW_LOG=1 logs where the draws come from)" OFF)
+if(JSRF_DRAW_CENSUS)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/draw_census.c" _jsrf_census_wraps
+         REGEX "^extern void sub_[0-9A-Fa-f]+_gen\\(void\\);")
+    list(APPEND _jsrf_wrap_lines ${_jsrf_census_wraps})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/draw_census.c")
+    message(STATUS "Draw census: built (JSRF_DRAW_LOG=1 in options.txt turns its log on)")
+endif()
 set(_jsrf_wraps "")
 foreach(_l IN LISTS _jsrf_wrap_lines)
     string(REGEX REPLACE "^extern void (sub_[0-9A-Fa-f]+)_gen\\(void\\);.*$" "\\1" _n "${_l}")
@@ -322,6 +333,11 @@ if(JSRF_GUEST_REGS)
         "${CMAKE_CURRENT_SOURCE_DIR}/switch/jsrf_switch.c"
         APPEND PROPERTY
         COMPILE_OPTIONS "-include;${JSRF_GUEST_REGS_HDR};-DJSRF_GUEST_REGS")
+    if(JSRF_DRAW_CENSUS)
+        # It reads the guest's esp and ebx: the registers, not the memory copy.
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/draw_census.c" APPEND PROPERTY
+            COMPILE_OPTIONS "-include;${JSRF_GUEST_REGS_HDR};-DJSRF_GUEST_REGS")
+    endif()
 endif()
 
 # JSRF_PGO application: the profile flags go on the generated TUs
@@ -416,6 +432,9 @@ file(WRITE "${JSRF_SEED_C}.new"
     "const size_t jsrf_shader_seed_len = ${_jsrf_seed_len};\n")
 configure_file("${JSRF_SEED_C}.new" "${JSRF_SEED_C}" COPYONLY)
 target_sources(jsrf_recomp PRIVATE "${JSRF_SEED_C}")
+if(JSRF_DRAW_CENSUS)
+    target_sources(jsrf_recomp PRIVATE draw_census.c)
+endif()
 
 if(IOS)
     # The iPhone / iPad app around the engine (ios/jsrf_ios.m: the window,

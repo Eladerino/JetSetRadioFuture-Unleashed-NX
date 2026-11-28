@@ -35,6 +35,8 @@
 #                      the release tag this tree is at (git describe).
 #                      Set it to stamp a build whose version differs
 #                      from the tree's tag, e.g. JSRF_VERSION=0.5.3-switch.
+#   JSRF_DRAW_CENSUS=1 build port/draw_census.c, the draw census (a test
+#                      build: JSRF_DRAW_LOG=1 in options.txt logs it)
 #   JSRF_GEN_OPT=...   compile options added for the generated code only,
 #                      after devkitPro's own (-O2): JSRF_GEN_OPT=-O3 to try
 #                      the wider optimisation on the game's code. Unset
@@ -219,6 +221,7 @@ cmake -S port -B "$WORK_DIR/build-switch" \
     -DJSRF_GUEST_REGS="${JSRF_GUEST_REGS:-ON}" \
     -DJSRF_PGO_GENERATE="${JSRF_PGO_GENERATE:-OFF}" \
     -DJSRF_PGO_USE="${JSRF_PGO_USE:-OFF}" \
+    -DJSRF_DRAW_CENSUS="${JSRF_DRAW_CENSUS:-OFF}" \
     ${JSRF_VERSION:+-DJSRF_VERSION="$JSRF_VERSION"} \
     ${JSRF_ICON:+-DJSRF_ICON="$JSRF_ICON"}
 cmake --build "$WORK_DIR/build-switch" -j"$JOBS"
