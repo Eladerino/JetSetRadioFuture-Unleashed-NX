@@ -34,6 +34,19 @@
  * HUD. A map pass's draws outside any piece (pass 0's backdrop) are the
  * "outside a piece" figure.
  *
+ * The rest, by who drew it (one line each, the busiest 16 callers):
+ *
+ *   [DRAWREST] t=60.0 #1 120.0 a frame (15.8% of the rest) 0x0004A1B3 < 0x0004C210 < 0x00013F02
+ *   [DRAWREST] t=60.0 top 4 61.2%, top 16 88.0%, 41 callers, 760.0 a frame in all
+ *
+ * Each draw in the rest is keyed by three return addresses: the one D3D's
+ * draw call returns to, then the next two found on the guest stack (a
+ * dword inside the XBE image whose bytes before it are an x86 call). The
+ * scan is a heuristic: a stale return address left on the stack can stand
+ * in for a real caller, so read the first address as exact and the other
+ * two as very likely. The addresses name game functions through the
+ * generated code (sub_XXXXXXXX holds them) or tools/switch/prof.sh.
+ *
  * "pieces seen" says whether the push wrap is reached at all: the regen
  * chain's leaf inliner (tools/regen/jsrf_inline_leaves.py) can copy a small
  * function into its callers, and an inlined call never comes here. 0 with
@@ -100,8 +113,10 @@ static void fence_written(uint32_t value);
 static void d3d_told(uint32_t from, uint32_t real, uint32_t told);
 
 static int s_on = -1;
+static long long s_t0_us;
 static int census_init(void)
 {
+    s_t0_us = now_us();
     const char *e = getenv("JSRF_DRAW_LOG");
     s_on = (e && e[0] == '1') ? 1 : 0;
     if (s_on) {
@@ -237,12 +252,104 @@ void sub_001BAA50(void)
     sub_001BAA50_gen();
 }
 
+/* ---- the rest, by who drew it ------------------------------------------ */
+extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
+
+/* Whether a is a return address: inside the image, after an x86 call
+ * (E8 rel32; FF /2 as reg, [reg], [reg+d8], [reg+d32] or [d32]). */
+static int is_ret(uint32_t a)
+{
+    const uint8_t *b;
+    if (a < g_xbox_image_lo + 8 || a >= g_xbox_image_hi || !g_ok(a - 8, 8)) return 0;
+    b = (const uint8_t *)g_xbox_mem_offset + a;
+    if (b[-5] == 0xE8) return 1;
+    if (b[-2] == 0xFF && (b[-1] & 0x38) == 0x10 && (b[-1] & 0xC0) == 0xC0) return 1;   /* call reg */
+    if (b[-2] == 0xFF && (b[-1] & 0x38) == 0x10 && (b[-1] & 0xC0) == 0x00
+        && (b[-1] & 7) != 4 && (b[-1] & 7) != 5) return 1;                             /* call [reg] */
+    if (b[-3] == 0xFF && (b[-2] & 0x38) == 0x10 && (b[-2] & 0xC0) == 0x40
+        && (b[-2] & 7) != 4) return 1;                                                 /* call [reg+d8] */
+    if (b[-6] == 0xFF && (b[-5] & 0x38) == 0x10
+        && ((b[-5] & 0xC0) == 0x80 || (b[-5] & 0xC7) == 0x05)) return 1;              /* [reg+d32], [d32] */
+    return 0;
+}
+
+#define REST_SLOTS 1024                 /* a power of two */
+#define REST_SCAN  64                   /* dwords of guest stack looked at */
+#define REST_TOP   16
+static struct { uint32_t ra[3]; unsigned long n; } s_rest[REST_SLOTS];
+static unsigned s_rest_used;
+static unsigned long s_rest_full;       /* draws with no slot left */
+
+/* A draw in the rest, at the entry of one of D3D's draw calls. */
+static void rest_drawn(void)
+{
+    uint32_t ra[3] = { u32(g_esp), 0, 0 }, h;
+    int k = 1, i;
+    for (i = 1; i <= REST_SCAN && k < 3; i++) {
+        uint32_t v = u32(g_esp + 4u * (uint32_t)i);
+        if (v != ra[k - 1] && is_ret(v)) ra[k++] = v;
+    }
+    h = (ra[0] * 0x9E3779B1u) ^ (ra[1] * 0x85EBCA77u) ^ (ra[2] * 0xC2B2AE3Du);
+    for (i = 0; i < REST_SLOTS; i++) {
+        unsigned j = (h + (uint32_t)i) & (REST_SLOTS - 1);
+        if (!s_rest[j].n) {
+            if (s_rest_used >= REST_SLOTS * 3 / 4) break;
+            s_rest[j].ra[0] = ra[0]; s_rest[j].ra[1] = ra[1]; s_rest[j].ra[2] = ra[2];
+            s_rest[j].n = 1;
+            s_rest_used++;
+            return;
+        }
+        if (s_rest[j].ra[0] == ra[0] && s_rest[j].ra[1] == ra[1] && s_rest[j].ra[2] == ra[2]) {
+            s_rest[j].n++;
+            return;
+        }
+    }
+    s_rest_full++;
+}
+
+/* The busiest callers, then how much of the rest the top 4 and 16 hold. */
+static void rest_report(double t, double f)
+{
+    int top[REST_TOP], ntop = 0, i, k;
+    unsigned long all = s_rest_full, top4 = 0, topn = 0;
+    for (i = 0; i < REST_SLOTS; i++) all += s_rest[i].n;
+    /* Picked one at a time, the busiest left each time: every 5 s, cheap. */
+    for (k = 0; k < REST_TOP; k++) {
+        int best = -1, j;
+        for (i = 0; i < REST_SLOTS; i++) {
+            if (!s_rest[i].n) continue;
+            for (j = 0; j < k && top[j] != i; j++) ;
+            if (j < k) continue;
+            if (best < 0 || s_rest[i].n > s_rest[best].n) best = i;
+        }
+        if (best < 0) break;
+        top[ntop++] = best;
+    }
+    for (k = 0; k < ntop; k++) {
+        const uint32_t *ra = s_rest[top[k]].ra;
+        unsigned long n = s_rest[top[k]].n;
+        if (k < 4) top4 += n;
+        topn += n;
+        fprintf(stderr, "[DRAWREST] t=%.1f #%d %.1f a frame (%.1f%% of the rest) 0x%08X < 0x%08X < 0x%08X\n",
+                t, k + 1, n / f, all ? 100.0 * n / all : 0.0, ra[0], ra[1], ra[2]);
+    }
+    fprintf(stderr, "[DRAWREST] t=%.1f top 4 %.1f%%, top %d %.1f%%, %u callers%s, %.1f a frame in all\n",
+            t, all ? 100.0 * top4 / all : 0.0, ntop, all ? 100.0 * topn / all : 0.0, s_rest_used,
+            s_rest_full ? " (table full: some not kept)" : "", all / f);
+    memset(s_rest, 0, sizeof s_rest);
+    s_rest_used = 0;
+    s_rest_full = 0;
+}
+
 /* D3D's six calls that start a draw (each writes NV2A's BEGIN_END once). */
 #define DRAW_CALL(fn)                                            \
     extern void fn##_gen(void);                                  \
     void fn(void)                                                \
     {                                                            \
-        if (s_on > 0) s_draws[s_from]++;                         \
+        if (s_on > 0) {                                          \
+            s_draws[s_from]++;                                   \
+            if (s_from == FROM_REST) rest_drawn();               \
+        }                                                        \
         fn##_gen();                                              \
     }
 extern void sub_00198A10_gen(void);
@@ -346,7 +453,7 @@ void sub_00012C80(void)
     if (s_since_us < 0) s_since_us = now;
     if (now - s_since_us < 5000000) return;
     f = s_frames ? (double)s_frames : 1.0;
-    t = now / 1e6;
+    t = (now - s_t0_us) / 1e6;
     for (all = 0, k = 0; k < FROMS; k++) all += s_draws[k];
     fprintf(stderr, "[DRAW] t=%.1f draws a frame: map areas in view %.1f (%.1f areas), out of view "
                     "%.1f (%.1f areas), map passes outside a piece %.1f, shadow passes %.1f, "
@@ -361,6 +468,7 @@ void sub_00012C80(void)
             s_w.slept ? s_w.bytes / 1024.0 / s_w.slept : 0.0,
             s_w.slept > s_w.unseen ? s_w.early_us / 1000.0 / (double)(s_w.slept - s_w.unseen) : 0.0,
             s_w.unseen, s_w.spun / f, s_w.spun_us / 1000.0 / f, s_w.passed / f);
+    rest_report(t, f);
     memset(s_draws, 0, sizeof s_draws);
     memset(&s_w, 0, sizeof s_w);
     s_areas[0] = s_areas[1] = 0;
