@@ -226,7 +226,10 @@ option(JSRF_DRAW_CENSUS "Build port/draw_census.c (JSRF_DRAW_LOG=1 logs where th
 if(JSRF_DRAW_CENSUS)
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/draw_census.c" _jsrf_census_wraps
          REGEX "^extern void sub_[0-9A-Fa-f]+_gen\\(void\\);")
-    list(APPEND _jsrf_wrap_lines ${_jsrf_census_wraps})
+    foreach(_l IN LISTS _jsrf_census_wraps)
+        string(REPLACE ";" "\;" _e "${_l}")
+        list(APPEND _jsrf_wrap_lines "${_e}")
+    endforeach()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/draw_census.c")
     message(STATUS "Draw census: built (JSRF_DRAW_LOG=1 in options.txt turns its log on)")
 endif()
