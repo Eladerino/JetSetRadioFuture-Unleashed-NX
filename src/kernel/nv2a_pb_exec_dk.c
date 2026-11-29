@@ -27,6 +27,7 @@
 #include "nv2a_backend.h"
 #include "nv2a_ae16_neon.h"   /* NEON ARRAY_ELEMENT16 unpack (RECOMP_PB_NEONIDX) */
 #include "nv2a_perf_defaults.h" /* default for the campaign's perf switches */
+#include "nv2a_walksplit.h"     /* RECOMP_WALKSPLIT=3: phase + hot-method brackets */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
@@ -2423,7 +2424,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.blend_dfactor = param;
         break;
     case NV097_CLEAR_SURFACE:
+        ws_push(3, MS_M_CLEAR);
         clear_surface(param);
+        ws_pop(3);
         break;
 
     case NV097_SET_BEGIN_END:
@@ -2443,12 +2446,16 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             /* Three ways a batch can have arrived, and only one is in use at
              * a time: vertices completed by SET_VERTEX4F, a payload written
              * with INLINE_ARRAY, or indices into the title's own arrays. */
+            /* Level 3: the draw submission only (METHOD-SPLIT-DESIGN.md
+             * §4b). The BEGIN half above stays unbracketed in MS_PH_LOOP. */
+            ws_push(3, MS_M_END);
             if (s_gpu.imm_count)
                 draw_immediate();
             else if (s_gpu.inline_count)
                 draw_inline_array();
             else
                 draw_primitive();
+            ws_pop(3);
             s_gpu.prim = 0;
             s_gpu.inline_count = 0;
             s_gpu.imm_count = 0;
@@ -2477,10 +2484,14 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!s_gpu.prim)
             break;
+        /* Level 3: index expansion only (§4b). The push sits after the
+         * early break, so a dropped draw cannot leave it open. */
+        ws_push(3, MS_M_DRAW);
         idx_widen();
         for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
             s_gpu.idx[s_gpu.idx_count++] = start + i;
         s_gpu.idx_mm = 0;
+        ws_pop(3);
         break;
     }
 
@@ -2767,6 +2778,8 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
         if (noninc) {
             switch (method) {
             case NV097_ARRAY_ELEMENT16:         /* two 16-bit indices a word */
+                /* Level 3: index ingestion (§4a). */
+                ws_push(3, MS_PH_IDX);
                 if (s_gpu.prim) {
                     uint32_t k = (NV_MAX_INDICES - s_gpu.idx_count) / 2, *d;
                     uint32_t lo = s_gpu.idx_lo, hi = s_gpu.idx_hi;
@@ -2796,8 +2809,11 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                 }
                 if (!datashadow) shadow_run(method, p, n);
                 s_ws.idx += n;
+                ws_pop(3);
                 return;
             case 0x1808:                        /* ARRAY_ELEMENT32 */
+                /* Level 3: index ingestion (§4a). */
+                ws_push(3, MS_PH_IDX);
                 if (s_gpu.prim) {
                     uint32_t k = NV_MAX_INDICES - s_gpu.idx_count, *d;
                     idx_widen();
@@ -2815,8 +2831,11 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                 }
                 if (!datashadow) shadow_run(method, p, n);
                 s_ws.idx += n;
+                ws_pop(3);
                 return;
             case NV097_INLINE_ARRAY:
+                /* Level 3: inline vertex buffering (§4a). */
+                ws_push(3, MS_PH_INL);
                 if (s_gpu.prim) {
                     uint32_t k = NV_MAX_INLINE - s_gpu.inline_count;
                     if (k > n) k = n;
@@ -2825,40 +2844,60 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                 }
                 if (!datashadow) shadow_run(method, p, n);
                 s_ws.inl += n;
+                ws_pop(3);
                 return;
             default:
                 break;
             }
         } else if (method >= NV097_SET_TRANSFORM_PROGRAM
                 && method < NV097_SET_TRANSFORM_CONSTANT + 0x80) {
+            /* Level 3: VP program/constant upload (§4a). */
+            ws_push(3, MS_PH_VP);
             i = vp_upload_run(method, p, n);
+            ws_pop(3);
+            /* VP straddle: the per-word loop below handles the rest of
+             * this run; those words belong to MS_PH_LOOP, not MS_PH_VP. */
+            if (i < n)
+                g_ws_vp_straddle += (uint64_t)(n - i);
         }
-        for (; i < n; i++) {
-            uint32_t m = noninc ? method : method + i * 4;
-            if (m < 0x2000u && s_plain[m / 4]) {
-                shadow_write(m, p[i]);
-                /* The noting, trimmed: a register count per run, folded
-                 * into the total below. unhandled_total is only ever read
-                 * by the report, so batching it within a run is invisible. */
-                if (note_trim)
-                    trim_noted++;
-                else if (unhandled_on())
-                    note_unhandled(m, p[i]);
-                s_ws.plain++;
-            } else {
-                if (!note_trim)
-                    rest_note(0, m);
-                nv2a_pb_exec_method(0, m, p[i]);
+        /* Level 3: the per-word loop (§4a) -- plain shadow writes plus
+         * exec_method calls. Skipped outright when the run was fully
+         * consumed above, so no empty bracket. */
+        if (i < n) {
+            ws_push(3, MS_PH_LOOP);
+            for (; i < n; i++) {
+                uint32_t m = noninc ? method : method + i * 4;
+                if (m < 0x2000u && s_plain[m / 4]) {
+                    shadow_write(m, p[i]);
+                    /* The noting, trimmed: a register count per run, folded
+                     * into the total below. unhandled_total is only ever read
+                     * by the report, so batching it within a run is invisible. */
+                    if (note_trim)
+                        trim_noted++;
+                    else if (unhandled_on())
+                        note_unhandled(m, p[i]);
+                    s_ws.plain++;
+                } else {
+                    if (!note_trim)
+                        rest_note(0, m);
+                    nv2a_pb_exec_method(0, m, p[i]);
+                }
             }
+            ws_pop(3);
         }
         if (trim_noted)
             s_gpu.unhandled_total += trim_noted;
         return;
     }
-    for (; i < n; i++) {
-        if (!note_trim)
-            rest_note(subch, noninc ? method : method + i * 4);
-        nv2a_pb_exec_method(subch, noninc ? method : method + i * 4, p[i]);
+    /* Level 3: the slow path's per-word loop is MS_PH_LOOP too (§4a). */
+    if (i < n) {
+        ws_push(3, MS_PH_LOOP);
+        for (; i < n; i++) {
+            if (!note_trim)
+                rest_note(subch, noninc ? method : method + i * 4);
+            nv2a_pb_exec_method(subch, noninc ? method : method + i * 4, p[i]);
+        }
+        ws_pop(3);
     }
 }
 

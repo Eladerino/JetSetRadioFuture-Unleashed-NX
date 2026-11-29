@@ -19,6 +19,14 @@
  *                       decode loop's own cost. Tens of thousands of
  *                       boundaries a frame; the report prints what they
  *                       cost so the arm can be read net of the probe.
+ *   RECOMP_WALKSPLIT=3  replaces the level-2 run/fence/index brackets
+ *                       with phase brackets (one per nv2a_pb_exec_run
+ *                       call: index, inline, VP upload, per-word loop)
+ *                       plus nested brackets on the three hot methods
+ *                       (draw submission, DRAW_ARRAYS, CLEAR_SURFACE).
+ *                       WS_FENCE/WS_RUN/WS_IDX read 0.00 by design:
+ *                       the fence folds into decode, runs into the
+ *                       phase buckets, index runs into MS_PH_IDX.
  *
  * Only the executor thread charges anything: the brackets are live only
  * between nv2a_ws_walk_begin and nv2a_ws_walk_end on that thread (the
@@ -44,17 +52,28 @@ enum {
     WS_WAIT_SYNC,
     WS_WAIT_ALL,
     WS_REPORT,      /* the walk's own log lines */
+    /* Level 3 (RECOMP_WALKSPLIT=3) method-split buckets. Appended here,
+     * after WS_REPORT, so no existing bucket -- in particular the
+     * WS_WAIT_* run, whose order matches W_* -- is renumbered. */
+    MS_PH_IDX,      /* level 3: index ingestion in nv2a_pb_exec_run */
+    MS_PH_INL,      /* level 3: inline vertex buffering */
+    MS_PH_VP,       /* level 3: VP program/constant upload */
+    MS_PH_LOOP,     /* level 3: the per-word loop */
+    MS_M_END,       /* level 3: SET_BEGIN_END END (draw submission) */
+    MS_M_DRAW,      /* level 3: DRAW_ARRAYS index expansion */
+    MS_M_CLEAR,     /* level 3: CLEAR_SURFACE */
     WS_N
 };
 
 #define WS_DEPTH 8
 
-extern int g_ws_level;                  /* -1 unread, 0 off, 1, 2 */
+extern int g_ws_level;                  /* -1 unread, 0 off, 1, 2, 3 */
 extern __thread int g_ws_sp;            /* bracket depth; 0 outside the walk */
 extern __thread int g_ws_stack[WS_DEPTH];
 extern __thread uint64_t g_ws_last;
 extern volatile uint64_t g_ws_acc[WS_N];   /* ticks, executor thread only */
 extern volatile uint64_t g_ws_bounds;
+extern volatile uint64_t g_ws_vp_straddle; /* level 3: VP-straddled words */
 
 void nv2a_ws_walk_begin(void);
 void nv2a_ws_walk_end(void);

@@ -544,6 +544,7 @@ __thread int g_ws_stack[WS_DEPTH];
 __thread uint64_t g_ws_last;
 volatile uint64_t g_ws_acc[WS_N];
 volatile uint64_t g_ws_bounds;
+volatile uint64_t g_ws_vp_straddle;
 static volatile uint64_t s_ws_walks;
 static double s_ws_tick_ns = 1.0, s_ws_bound_ns;
 
@@ -569,10 +570,10 @@ void nv2a_ws_walk_begin(void)
             t1 = ws_tick();
             s_ws_bound_ns = (double)(t1 - t0) * s_ws_tick_ns / 4096.0;
             fprintf(stderr, "[WALKSPLIT] level %d: one clock read %.0f ns\n",
-                    lv > 2 ? 2 : lv, s_ws_bound_ns);
+                    lv > 3 ? 3 : lv, s_ws_bound_ns);
             fflush(stderr);
         }
-        g_ws_level = lv > 2 ? 2 : lv;
+        g_ws_level = lv > 3 ? 3 : lv;
     }
     if (g_ws_level <= 0) return;
     g_ws_stack[0] = WS_WALK;
@@ -620,6 +621,32 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
                  d[WS_REPORT], d[WS_WALK],
                  (double)(bounds - last_bounds) / f, s_ws_bound_ns,
                  (double)(bounds - last_bounds) / f * s_ws_bound_ns / 1e6);
+    /* Level 3 adds the method-split line (METHOD-SPLIT-DESIGN.md §7).
+     * WS_FENCE/WS_RUN/WS_IDX read 0.00 in the walk-split line above by
+     * design, not because the fence check became free: at level 3 the
+     * fence folds into decode, runs into the phase buckets, index runs
+     * into MS_PH_IDX (§5). The straddle count is the window's delta, in
+     * words (not per frame): words the per-word loop handled after a VP
+     * upload in the same run. */
+    if (g_ws_level == 3 && i > 0 && (unsigned long)i < n) {
+        static uint64_t last_straddle;
+        uint64_t straddle = g_ws_vp_straddle - last_straddle;
+        last_straddle = g_ws_vp_straddle;
+        i += snprintf(buf + i, n - (unsigned long)i,
+                      "\n[perf] method split (RECOMP_WALKSPLIT=3): %.2f ms/frame in %.0f walks/frame ="
+                      " decode %.2f, phases (index %.2f, vp %.2f, inline %.2f, loop %.2f),"
+                      " draws (arrays %.2f, end %.2f, clear %.2f), single methods %.2f,"
+                      " waits (sync %.2f), rest of walk %.2f; %.0f boundaries/frame at %.0f ns"
+                      " (probe ~%.2f ms/frame); vp straddle %llu words"
+                      " (WS_FENCE/WS_RUN/WS_IDX read 0.00 by design at level 3)",
+                      (double)tot * k, (double)(walks - last_walks) / f,
+                      d[WS_DECODE], d[MS_PH_IDX], d[MS_PH_VP], d[MS_PH_INL], d[MS_PH_LOOP],
+                      d[MS_M_DRAW], d[MS_M_END], d[MS_M_CLEAR], d[WS_METHOD],
+                      d[WS_WAIT_SYNC], d[WS_WALK],
+                      (double)(bounds - last_bounds) / f, s_ws_bound_ns,
+                      (double)(bounds - last_bounds) / f * s_ws_bound_ns / 1e6,
+                      (unsigned long long)straddle);
+    }
     last_bounds = bounds;
     last_walks = walks;
     return i;
@@ -771,9 +798,13 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                     else
                         for (uint32_t i = 0; i < n; i++) buf[i] = pb_word(mem, va + i * 4);
                     int took;
-                    ws_push(2, WS_IDX);
+                    /* Level 3 only: WS_IDX is not pushed -- its time is
+                     * MS_PH_IDX inside nv2a_pb_exec_run. The pop needs
+                     * the same guard: an unguarded pop would close the
+                     * enclosing bracket. */
+                    if (g_ws_level == 2) ws_push(2, WS_IDX);
                     took = nv2a_pb_exec_indices(subch, method, run, n);
-                    ws_pop(2);
+                    if (g_ws_level == 2) ws_pop(2);
                     if (took) {
                         va += n * 4;
                         words += n;
@@ -807,7 +838,8 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                 uint32_t n = count;
                 int has_fence = 0;
                 if (n > (end_va - va) / 4) n = (end_va - va) / 4;
-                ws_push(2, WS_FENCE);
+                /* Level 3 only: the fence check folds into WS_DECODE. */
+                if (g_ws_level == 2) ws_push(2, WS_FENCE);
                 if (fencescan_on() && !s_scan_enabled)
                     has_fence = pb_run_has_fence(method, noninc, n);
                 else
@@ -816,13 +848,15 @@ uint32_t nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                         if (s_scan_enabled) note(subch, m);
                         if (m == 0x1D70u) has_fence = 1;
                     }
-                ws_pop(2);
+                if (g_ws_level == 2) ws_pop(2);
                 if (n && !has_fence) {
                     extern void nv2a_pb_exec_run(uint32_t, uint32_t, int,
                                                  const uint32_t *, uint32_t);
-                    ws_push(2, WS_RUN);
+                    /* Level 3 only: the run's time is the phase bracket
+                     * inside nv2a_pb_exec_run. */
+                    if (g_ws_level == 2) ws_push(2, WS_RUN);
                     nv2a_pb_exec_run(subch, method, noninc, params, n);
-                    ws_pop(2);
+                    if (g_ws_level == 2) ws_pop(2);
                     va += n * 4;
                     words += n;
                     continue;
