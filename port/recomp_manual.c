@@ -2548,9 +2548,18 @@ static void mscript_dump(uint32_t flow, uint32_t state)
     fflush(stderr);
 }
 extern void nv2a_set_wide_scene(int on);
+extern int nv2a_ws_hold43_on(void);
+extern int nv2a_ws_squeeze_mode(void);
 /* What the flow last said about widescreen (-1 nothing yet: the boot logos,
  * widened, see jsrf_wide_boot). */
 static int s_wide_scene_said = -1;
+/* Hold43: a 4:3 screen (menu, character select, VS/graffiti setup) holds
+ * the scene at 4:3 while it runs. The hold sites stamp a 50 ms window
+ * (Miggas's value); the scene gate honours it, so the gate/hold run order
+ * within a frame does not matter. s_ws_held tracks whether a hold episode
+ * is in progress, for the transition logs. */
+static double s_ws_hold_until = 0.0;
+static int s_ws_held = 0;
 static int wide_log_on(void)
 {
     static int on = -1;
@@ -2921,12 +2930,23 @@ void sub_00051FC0(void)
               int want;
               if (title_wide < 0) title_wide = getenv("JSRF_WIDE_TITLE") ? 1 : 0;
               want = (mi != 0x5Au) || title_wide;
+              /* Hold43: a hold site stamps a 50 ms window; while it is
+               * fresh the screen stays 4:3 whatever the mission says.
+               * The write below is unconditional: the gate as written
+               * only wrote on want-change, so a hold site's scene-0
+               * write would otherwise stick after the menu ended. */
+              if (pad_now() < s_ws_hold_until)
+                  want = 0;
               if (want != s_wide_scene_said) {
                   s_wide_scene_said = want;
-                  nv2a_set_wide_scene(want);
                   if (wide_log_on())
                       fprintf(stderr, "[WIDE] t=%.1f mission %08X: %s\n", pad_now(), mi,
                               want ? "widened" : "kept 4:3 (pillarboxed)");
+              }
+              nv2a_set_wide_scene(want);
+              if (want && s_ws_held) {
+                  s_ws_held = 0;
+                  fprintf(stderr, "[WS] widescreen again\n");
               }
           } }
         if (log_on && *(uint32_t *)(m + flow + 0x5C) != last_state) {
@@ -2937,6 +2957,49 @@ void sub_00051FC0(void)
     }
     sub_00051FC0_gen();
 }
+
+/* ---- Hold43: 4:3 screens ----------------------------------------------------
+ * Menu frame start, character select, VS setup and graffiti select hold the
+ * scene at 4:3 while they run: a per-frame scene-state write plus a 50 ms
+ * window the scene gate honours. The title stays pillarboxed via the
+ * existing scene gate -- no new code there. */
+static int ws_hold_on(void)
+{
+    /* Env latch + squeeze mode only, deliberately NOT the live wide scene:
+     * the second menu frame would see scene 0 and flicker. */
+    return nv2a_ws_hold43_on() && nv2a_ws_squeeze_mode();
+}
+
+static void ws_hold43(void)
+{
+    if (!ws_hold_on())
+        return;
+    s_ws_hold_until = pad_now() + 0.05;
+    nv2a_set_wide_scene(0);
+    if (!s_ws_held) {
+        s_ws_held = 1;
+        fprintf(stderr, "[WS] 4:3 screen: shown 4:3\n");
+    }
+}
+
+#define WS_HOLD43(name) \
+    extern void name##_gen(void); \
+    void name(void) \
+    { \
+        ws_hold43(); \
+        name##_gen(); \
+    }
+/* One per line as well as inside the macro: the pipeline's manual_scan finds
+ * wrapped functions by these declarations, and emits each body as sub_X_gen
+ * only if it sees one. */
+extern void sub_00077730_gen(void);
+extern void sub_0011AC50_gen(void);
+extern void sub_0007D100_gen(void);
+extern void sub_0007CFE0_gen(void);
+WS_HOLD43(sub_00077730)   /* menu frame start */
+WS_HOLD43(sub_0011AC50)   /* character select */
+WS_HOLD43(sub_0007D100)   /* VS setup */
+WS_HOLD43(sub_0007CFE0)   /* graffiti select */
 
 /* ---- sub_0018E584: D3D's DAC gamma-ramp upload (CMiniport, runs in the
  * vblank DPC via sub_00193D10 when a SetGammaRamp is pending): writes the
