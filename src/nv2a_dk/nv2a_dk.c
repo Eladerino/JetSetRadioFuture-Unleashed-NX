@@ -127,6 +127,7 @@ extern int nv2a_widescreen(void);
 extern int nv2a_wide_stretch(void);
 extern int nv2a_wide_scene(void);
 extern float nv2a_wide_squeeze(void);
+extern int nv2a_ws_squeeze_mode(void);
 
 /* ── The device, the queue, command memory ─────────────────────────── */
 
@@ -2537,6 +2538,11 @@ static uint8_t s_stage_amin[4];         /* each bound stage's (bind_stage) */
 static uint32_t s_tex_content;          /* the texture tex_get last returned */
 static uint32_t s_stage_content[4];     /* each bound stage's (bind_stage) */
 static uint32_t s_stage_rt[4];          /* the stage samples a render target */
+static uint32_t s_stage_rt_w[4];        /* that render target's size (bind_stage):
+                                         * the squeeze's frame-sample keep rule
+                                         * only counts a 640x480 one -- the frame
+                                         * itself -- not a small preview target */
+static uint32_t s_stage_rt_h[4];
 static uint32_t s_stage_hud[4];         /* the stage's texture is the HUD sheet */
 
 static uint8_t amin_class(uint32_t a)   /* 0..255 */
@@ -2964,6 +2970,44 @@ static int wide_nosqueeze_on(void)
     return on;
 }
 
+/* Squeeze mode's frame-global factor (design §4.1/§4.3): the shape
+ * factor while squeeze mode runs in a live wide scene, else 1
+ * (identity). Only draws on the 640x480 screen ever squeeze -- smaller
+ * render targets (a graffiti preview, a boost-blur target) are squeezed
+ * only once pasted across the screen, by their paste draw. */
+static float ws_k_for_surface(uint32_t w, uint32_t h)
+{
+    if (w != 640 || h != 480 || !nv2a_ws_squeeze_mode() || !nv2a_wide_scene())
+        return 1.0f;
+    return nv2a_wide_squeeze();
+}
+
+/* Split screen (design §6): the renderer notes a 320-wide view clip,
+ * and the guest wrappers read ws_split() -- seen within the last 200 ms
+ * -- to halve their HUD moves. The same cross-thread shape as
+ * g_wide_scene (volatile, written by one thread, read by another, no
+ * lock). The 200 ms window, not stream order, is correct here because
+ * split-screen state persists across many frames while a split game is
+ * running; a stale-true window of 200 ms after the last split draw only
+ * halves HUD moves that were already half-moving. */
+static volatile uint64_t s_ws_split_ticks;
+static volatile int s_ws_split_seen;
+
+void nv2a_ws_note_split(void)
+{
+    s_ws_split_ticks = armGetSystemTick();
+    if (!s_ws_split_seen) {
+        s_ws_split_seen = 1;
+        fprintf(stderr, "[WS] split screen: the HUD moves half as far\n");
+    }
+}
+
+int nv2a_ws_split(void)
+{
+    return s_ws_split_seen
+        && (armGetSystemTick() - s_ws_split_ticks) < armGetSystemTickFreq() / 5;
+}
+
 /* The known text sheets (capture flight, Nov 25): 0x719DCBF8 is the
  * menu/UI sheet -- the char-select big overlay, the name-row draws and
  * the pause banners all sample it -- and 0xE8C5F12C is the name-row
@@ -3016,6 +3060,8 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
     s_stage_amin[i] = 2;                /* the stand-in is (0, 0, 0, 1) */
     s_stage_content[i] = 0;
     s_stage_rt[i] = 0;
+    s_stage_rt_w[i] = 0;
+    s_stage_rt_h[i] = 0;
     s_stage_hud[i] = 0;
     if (!(control0 & 0x40000000u) || !regs[base] || !b->tex_va[i])
         return dkMakeTextureHandle(DESC_DUMMY, 0);
@@ -3067,6 +3113,8 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
         s_stage_amin[i] = 0;            /* whatever was drawn there */
         s_stage_content[i] = 0;         /* no texture: the log prints the VA */
         s_stage_rt[i] = 1;
+        s_stage_rt_w[i] = rt->w;
+        s_stage_rt_h[i] = rt->h;
     } else {
         desc = tex_get(va, color, w, h, pitch, tex_levels(color, format, w, h, pitch),
                        regs[base + 8], b->pal_va[i]);
@@ -4605,6 +4653,35 @@ static void surface_scissor(const uint32_t *r, const DkSurf *s, uint32_t sc[4])
     if (y1 > s->h) y1 = s->h;
     if (x1 <= x0 || y1 <= y0)
         x0 = y0 = 0, x1 = s->w, y1 = s->h;
+    if (s->w == 640 && s->h == 480) {
+        /* Squeeze mode (design §4.3): the clip rect squeezes with the
+         * geometry, about the same centre, so a clipped 2D draw does not
+         * show past its box. X only (k is an x-only transform); y is
+         * untouched. The centre is the clip rect's own middle -- the
+         * view's middle (320 for a full screen, 160/480 for a split
+         * view) -- never the drawn box's: a 2D draw clipped to a sub-box
+         * squeezes about the screen's middle (the v304 rule). The
+         * DkRState cache keys on the whole state including sc
+         * (apply_state, below), so a k-change re-applies the scissor;
+         * no separate invalidation is needed (open check O5, closed by
+         * construction). */
+        float k = ws_k_for_surface(s->w, s->h);
+        if (k != 1.0f) {
+            float c = 0.5f * (float)(x0 + x1);
+            float fx0 = c + ((float)x0 - c) * k, fx1 = c + ((float)x1 - c) * k;
+            if (fx0 < 0.0f) fx0 = 0.0f;
+            if (fx1 > (float)s->w) fx1 = (float)s->w;
+            x0 = (uint32_t)(fx0 + 0.5f);
+            x1 = (uint32_t)(fx1 + 0.5f);
+            if (x1 <= x0)
+                x0 = 0, x1 = s->w;
+        }
+        /* Split screen (design §6): a 320-wide clip is one player's
+         * view (320x480, or 320x240 with three or four players). */
+        if (nv2a_ws_squeeze_mode() && (r[0x200 / 4] >> 16) == 320
+            && ((r[0x204 / 4] >> 16) == 480 || (r[0x204 / 4] >> 16) == 240))
+            nv2a_ws_note_split();
+    }
     phys_rect(s, x0, y0, x1, y1, sc);
 }
 
@@ -5892,6 +5969,101 @@ static int wide_fill_test(const Nv2aRawBatch *b, float s, float ndc[4])
 /* The per-draw classification (WIDE5 §6.3). Sets vd->wide to (k, a, 0, 0)
  * and returns the class. Identity (1, 0) whenever wide is off, and for
  * every 3D draw: the guest already widened those. */
+/* Squeeze mode's per-draw u_wide (design §4.1/§4.2): every draw on the
+ * 640x480 screen is squeezed by k about centre c (NDC), so the wide view
+ * is held squeezed in the surface and present() un-squeezes it. One
+ * (k, a) per draw, one writer: this replaces wide_classify in squeeze
+ * mode (the set site below calls one or the other, never both). The
+ * classifier and its [DRAW]/[WIDE] log stay as the diagnostic; they run
+ * in classify mode, as before.
+ *
+ *   k = nv2a_wide_squeeze() in a live wide scene, else 1.
+ *   c = the squeeze centre in NDC, from the current surface-clip rect
+ *       (r[0x200/4]: the view's middle -- 0 for a full-screen view,
+ *       -0.5/+0.5 for split-screen views); a = c * (1 - k).
+ *
+ * The keep rules (a layer kept full-width, k = 1): a flat untextured
+ * quad across the whole width; a stencil-tested draw (its stencil mask
+ * is in screen space); a draw sampling the frame already drawn (and
+ * squeezed). The VP camquad keep is DEFERRED to the flight (design
+ * §4.2): VP draws are squeezed unconditionally in v1. */
+static void ws_squeeze_set(const Nv2aRawBatch *b, const uint32_t *r, UboVsDraw *vd, int has_depth)
+{
+    float s = nv2a_wide_squeeze();
+    float k = s, a = 0.0f;
+    uint32_t dif = s_draws - s_draws_at_begin;
+    uint32_t clip = r[0x200 / 4];
+    uint32_t cx0 = clip & 0xFFFFu, cw = clip >> 16;
+    float c_ndc, nxlo = 0.0f, nxhi = 0.0f;
+    int flat = 0, keep = 0, i;
+    const char *why = NULL;
+    static int said_on;
+
+    vd->wide[0] = 1.0f; vd->wide[1] = 0.0f; vd->wide[2] = 0.0f; vd->wide[3] = 0.0f;
+    if (!nv2a_wide_scene())
+        return;
+    if (!said_on) {
+        said_on = 1;
+        fprintf(stderr, "[WS] squeeze on: every 640x480 draw squeezed by k=%.4f (RECOMP_WS_MODE=squeeze)\n",
+                (double)s);
+    }
+    if (cw == 0) { cx0 = 0; cw = 640; }   /* degenerate clip: the full screen */
+    c_ndc = ((float)cx0 + (float)cw * 0.5f) / 320.0f - 1.0f;
+    a = c_ndc * (1.0f - s);
+    flat = b->surface.width == 640 && b->surface.height == 480
+        && (b->xform == 0 || (b->xform == 2 && s_prog_inputs == 0x1F9B));
+    if (flat && s_dl_box_ok) {
+        float w = (float)b->surface.width;
+        nxlo = s_dl_box[0] * 2.0f / w - 1.0f;
+        nxhi = s_dl_box[1] * 2.0f / w - 1.0f;
+        /* A flat, untextured quad across the whole width (a fade, a
+         * flash, the letterbox bars): squeezing it would squeeze the
+         * backdrop it is, so it stays full-width. A quad may overshoot
+         * by up to a whole width; the test only bounds the span. */
+        if (nxlo <= -0.96f && nxhi >= 0.96f && !s_stage_content[0]) {
+            keep = 1; why = "flat full-width";
+        }
+    }
+    if (!keep && has_depth && r[0x32C / 4]) {
+        /* Stencil-tested: the shadow pass's darkening quad. Its stencil
+         * mask is in screen space; squeezing the quad but not the mask
+         * would misalign them. r[0x32C/4] is the stencil-test enable,
+         * the word apply_state reads -- the design's §4.2 cites 0x30C,
+         * which is the depth-test enable (nv2a_pb_exec_dk.c:1792), so
+         * 0x30C here would have kept nearly every 3D draw. */
+        keep = 1; why = "stencil";
+    }
+    if (!keep) {
+        /* Sampling the frame already drawn (and squeezed): the boost
+         * blur. Squeezed twice it went back to 4:3. Only the frame
+         * itself counts (a 640x480 render target): a small target -- a
+         * character-select preview, a graffiti build -- was drawn
+         * unsqueezed, and its paste is squeezed with everything, so
+         * the preview cannot separate from its frame (§4.4). */
+        for (i = 0; i < 4; i++)
+            if (s_stage_rt[i] && s_stage_rt_w[i] == 640 && s_stage_rt_h[i] == 480) {
+                keep = 1; why = "frame sample";
+                break;
+            }
+    }
+    if (keep) {
+        k = 1.0f; a = 0.0f;
+        if (draw_log_on()) {
+            char t0[24];
+            if (s_stage_rt[0])
+                snprintf(t0, sizeof t0, "0x%08X(rt)", b->tex_va[0]);
+            else if (s_stage_content[0])
+                snprintf(t0, sizeof t0, "%08X", s_stage_content[0]);
+            else
+                snprintf(t0, sizeof t0, "-");
+            fprintf(stderr, "[WS] f%u %4u full-width layer: xf=%d v=%u tex0=%s sten=%d span x[%.2f..%.2f] -> kept (%s)\n",
+                    s_frames, dif, b->xform, b->vertex_count, t0, r[0x32C / 4] ? 1 : 0,
+                    (double)nxlo, (double)nxhi, why);
+        }
+    }
+    vd->wide[0] = k; vd->wide[1] = a; vd->wide[2] = 0.0f; vd->wide[3] = 0.0f;
+}
+
 static int wide_classify(const Nv2aRawBatch *b, const uint32_t *r, UboVsDraw *vd)
 {
     float s = 0.75f, k = 1.0f, a = 0.0f;
@@ -6124,9 +6296,10 @@ static void dk_draw_raw_body(const Nv2aRawBatch *b)
                 | (zclamp_vertex() ? 4u : 0u) | (lit ? 8u : 0u) | (texed ? 16u : 0u);
     memcpy(vd.attr, b->attr_const, sizeof vd.attr);
     /* The VSD push waits until after upload_draw: the wide classifier
-     * (wide_classify, below) needs the attr-0 box upload_draw measures,
-     * and it sets vd.wide. The push itself is unchanged -- it still
-     * goes out before the draw, and only when vd changed. */
+     * (wide_classify, or ws_squeeze_set's keep rule, below) needs the
+     * attr-0 box upload_draw measures, and it sets vd.wide. The push
+     * itself is unchanged -- it still goes out before the draw, and
+     * only when vd changed. */
 
     /* The fragment stage's. */
     memset(&fd, 0, sizeof fd);
@@ -6284,7 +6457,16 @@ static void dk_draw_raw_body(const Nv2aRawBatch *b)
      * in the frame. The wide classifier runs here for the same reason,
      * and the VSD push follows it, so a classified draw's u_wide
      * reaches the GPU before the draw. */
-    wide_classify(b, r, &vd);
+    /* One u_wide writer per draw (§0.1): squeeze mode takes the
+     * frame-global squeeze (ws_squeeze_set, above), classify mode the
+     * per-draw classification (wide_classify) -- never both, or the
+     * picture double-squeezes (falsifier F7). The classifier and its
+     * [DRAW]/[WIDE] log stay as the diagnostic; they run in classify
+     * mode, as before. */
+    if (nv2a_ws_squeeze_mode())
+        ws_squeeze_set(b, r, &vd, has_depth);
+    else
+        wide_classify(b, r, &vd);
     if (memcmp(&vd, &s_sh_vsd, sizeof vd)) {
         s_sh_vsd = vd;
         dkCmdBufPushConstants(s_cmd, s_ubo + UBO_VSD, UBO_VSD_SZ, 0, sizeof vd, &vd);
