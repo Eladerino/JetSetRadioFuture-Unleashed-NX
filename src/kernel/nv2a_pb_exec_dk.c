@@ -114,6 +114,24 @@ static int bulkrun_on(void)
     return on;
 }
 
+/* RECOMP_PB_DISPATCH_MEMO=1: the per-method dispatch memo for the
+ * default chain (DISPATCH-MEMO-DESIGN.md). On first sight the chain
+ * runs as today and the class of whichever handler took the method is
+ * recorded in s_dcls; on later calls the default case calls that
+ * handler directly, skipping the chain. Off by default, in the same
+ * explicit-"1" form as the levers above -- NOT nv2a_perf_switch, whose
+ * default would switch this on. */
+static int dispmemo_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_DISPATCH_MEMO");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
 void nv2a_pb_exec_report(void);
 
 /* Would writing this surface land on the title's own image?
@@ -2129,12 +2147,46 @@ static inline int pb_neonidx(void)
  * ones excluded where this is set (nv2a_pb_exec_method's default case). */
 static uint8_t s_plain[0x2000 / 4];
 
+/* s_dcls[m / 4]: the dispatch memo (DISPATCH-MEMO-DESIGN.md §1). Which
+ * handler of the default chain took method m on first sight, 0 = not yet
+ * seen. The memo stores the handler identity, not the outcome: every
+ * class arm calls the same handler with the same (method, param), so any
+ * effect that depends on the parameter or on executor state still runs
+ * inside the original handler. Only the selection is memoized, and the
+ * selection is a pure function of the method number for every handler in
+ * the chain (verified by reading each one: a switch or range tests on
+ * method alone). A method whose handler depends on more than the method
+ * number must NOT be memoized -- the switch cases and pre-switch traps
+ * never reach the default case, and the fell-through class is s_plain's,
+ * so no such method can land here. */
+enum {
+    DCLS_RS = 1,       /* capture_render_state took it */
+    DCLS_XF,            /* capture_transform took it */
+    DCLS_VP,            /* vp_method took it (single words; runs are vp_upload_run's) */
+    DCLS_TEX,           /* tex range: record_tex_reg + note_unhandled */
+    DCLS_VAOFF,         /* vertex-array offset range */
+    DCLS_VAFMT,         /* vertex-array format range */
+    DCLS_IMM            /* imm_attr_write took it */
+};
+static uint8_t s_dcls[0x2000 / 4];
+
+static inline void memo_learn(uint32_t method, uint8_t cls)
+{
+    if (dispmemo_on() && pb_fast() && method < 0x2000u)
+        s_dcls[method / 4] = cls;
+}
+
 /* Words the walk handed over, by how they were taken, for the [perf] line.
  * The bulk fields are the level-3 lever counters (§2.7): counted once per
- * bulk call, not per word. */
+ * bulk call, not per word. The memo fields are the dispatch-memo counters
+ * (DISPATCH-MEMO-DESIGN.md §5): counted per dispatch, increments only, and
+ * only while RECOMP_PB_DISPATCH_MEMO=1, so they read zero when the memo is
+ * off -- that is how a null result is told from a lever that never ran. */
 static struct {
     uint64_t words, consts, prog, idx, inl, plain;
     uint64_t bulk_inc_calls, bulk_inc_words, bulk_flat_calls, bulk_flat_words;
+    uint64_t memo_chain, memo_rs, memo_xf, memo_vp, memo_tex, memo_vaoff,
+             memo_vafmt, memo_imm;
 } s_ws;
 
 void nv2a_pb_exec_words(uint64_t out[6])
@@ -2150,6 +2202,16 @@ void nv2a_pb_exec_bulk(uint64_t out[4])
 {
     out[0] = s_ws.bulk_inc_calls;  out[1] = s_ws.bulk_inc_words;
     out[2] = s_ws.bulk_flat_calls; out[3] = s_ws.bulk_flat_words;
+}
+
+/* Dispatch-memo counters since boot, in order: default-case entries that
+ * ran the full chain, then dispatches via the memo per class (RS, XF, VP,
+ * TEX, VAOFF, VAFMT, IMM). Same read pattern as the bulk counters. */
+void nv2a_pb_exec_memo(uint64_t out[8])
+{
+    out[0] = s_ws.memo_chain; out[1] = s_ws.memo_rs;  out[2] = s_ws.memo_xf;
+    out[3] = s_ws.memo_vp;    out[4] = s_ws.memo_tex; out[5] = s_ws.memo_vaoff;
+    out[6] = s_ws.memo_vafmt; out[7] = s_ws.memo_imm;
 }
 
 /* The words none of those fast paths took ("the rest" on the [perf] line),
@@ -2307,6 +2369,31 @@ static void trap_deliver(uint32_t subch, uint32_t method, uint32_t param)
     (void)method;
     (void)xbox_nv2a_software_method_sync(subch, param);
     trap_timed(&started);
+}
+
+/* The vertex-array offset/format writes, as small helpers so the default
+ * chain and the dispatch memo share one copy of each effect
+ * (DISPATCH-MEMO-DESIGN.md §3). Moved verbatim out of the default case;
+ * the range tests stay with the callers. */
+static void va_offset_write(uint32_t method, uint32_t param)
+{
+    /* Resolved here, once, so every consumer -- the rasteriser's
+     * attribute reads and the diagnostics alike -- sees the same
+     * address. A vertex array offset is a DMA-object offset exactly
+     * like a surface offset: physical, and addressable only through
+     * the window when it names contiguous memory. */
+    s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset =
+        dma_resolve(param);
+}
+
+static void va_format_write(uint32_t method, uint32_t param)
+{
+    VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+    a->type   =  param        & 0x0F;
+    a->size   = (param >> 4)  & 0x0F;
+    if (a->size == 7)                   /* SIZE_3W */
+        a->size = 3;
+    a->stride = (param >> 8)  & 0xFF;
 }
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
@@ -2650,31 +2737,101 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
 
     default:
-        if ((capture_fast_on() ? capture_render_state_fast(method, param)
-                               : capture_render_state(method, param))
-                || capture_transform(method, param)
-                || vp_method(method, param))
+        /* Dispatch memo (DISPATCH-MEMO-DESIGN.md §1): on first sight the
+         * chain below runs and memo_learn records which handler took the
+         * method; on later calls the table is consulted first and that
+         * handler is called directly with the same (method, param). The
+         * memo stores the handler identity, never the outcome, and each
+         * arm below is the same handler the chain called -- so the effect
+         * is exactly the chain's. Gated on the switch and pb_fast(), like
+         * s_plain: with the switch unset this block is dead and the chain
+         * runs exactly as before. */
+        if (dispmemo_on() && pb_fast() && method < 0x2000u) {
+            uint8_t cls = s_dcls[method / 4];
+            if (cls) {
+                switch (cls) {
+                case DCLS_RS:
+                    capture_render_state(method, param);
+                    s_ws.memo_rs++;
+                    break;
+                case DCLS_XF:
+                    capture_transform(method, param);
+                    s_ws.memo_xf++;
+                    break;
+                case DCLS_VP:
+                    vp_method(method, param);
+                    s_ws.memo_vp++;
+                    break;
+                case DCLS_TEX:
+                    /* The chain's tail for a tex-range method is
+                     * record_tex_reg, then the vertex-array tests miss,
+                     * then imm_attr_write returns 0 and the learn-plain
+                     * attempt runs. That attempt is a no-op whenever this
+                     * arm is reached: with RECOMP_PB_TEXPLAIN on, the
+                     * method learned s_plain on the same first pass and
+                     * the s_plain shortcut pre-empts this case; with it
+                     * off, the learner's tex-range exclusion blocks it.
+                     * So record + note is the whole tail. */
+                    record_tex_reg(method, param);
+                    note_unhandled(method, param);
+                    s_ws.memo_tex++;
+                    break;
+                case DCLS_VAOFF:
+                    va_offset_write(method, param);
+                    s_ws.memo_vaoff++;
+                    break;
+                case DCLS_VAFMT:
+                    va_format_write(method, param);
+                    s_ws.memo_vafmt++;
+                    break;
+                case DCLS_IMM:
+                    imm_attr_write(method, param);
+                    s_ws.memo_imm++;
+                    break;
+                default:
+                    /* Unreachable: memo_learn only writes
+                     * DCLS_RS..DCLS_IMM. Clear cls so the chain below
+                     * runs and relearns instead of dropping the word. */
+                    cls = 0;
+                    break;
+                }
+                if (cls)
+                    break;
+            }
+            s_ws.memo_chain++;
+        }
+        /* The chain, as shipped, as sequential ifs with the same
+         * short-circuit order as the old `||` chain (each handler is
+         * tried only if the ones before it returned 0), plus a
+         * memo_learn at each take point. */
+        if (capture_fast_on() ? capture_render_state_fast(method, param)
+                              : capture_render_state(method, param)) {
+            memo_learn(method, DCLS_RS);
             break;
-        if (method >= NV_TEX_FIRST && method <= NV_TEX_LAST)
+        }
+        if (capture_transform(method, param)) {
+            memo_learn(method, DCLS_XF);
+            break;
+        }
+        if (vp_method(method, param)) {
+            memo_learn(method, DCLS_VP);
+            break;
+        }
+        if (method >= NV_TEX_FIRST && method <= NV_TEX_LAST) {
             record_tex_reg(method, param);
+            memo_learn(method, DCLS_TEX);
+        }
         if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
                 && method < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4) {
-            /* Resolved here, once, so every consumer -- the rasteriser's
-             * attribute reads and the diagnostics alike -- sees the same
-             * address. A vertex array offset is a DMA-object offset exactly
-             * like a surface offset: physical, and addressable only through
-             * the window when it names contiguous memory. */
-            s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset =
-                dma_resolve(param);
+            va_offset_write(method, param);
+            memo_learn(method, DCLS_VAOFF);
         } else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
                 && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
-            VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
-            a->type   =  param        & 0x0F;
-            a->size   = (param >> 4)  & 0x0F;
-            if (a->size == 7)                   /* SIZE_3W */
-                a->size = 3;
-            a->stride = (param >> 8)  & 0xFF;
-        } else if (!imm_attr_write(method, param)) {
+            va_format_write(method, param);
+            memo_learn(method, DCLS_VAFMT);
+        } else if (imm_attr_write(method, param)) {
+            memo_learn(method, DCLS_IMM);
+        } else {
             /* Shadow-only, and it always will be: every test above is on the
              * method alone. Not the semaphore release or NOP (taken before
              * the switch only with a semaphore registered / a parameter).
