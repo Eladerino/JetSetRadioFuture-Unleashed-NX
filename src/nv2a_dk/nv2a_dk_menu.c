@@ -671,6 +671,22 @@ static void wide_set(intptr_t a, int i)
    * start; a widescreen choice made here must retire it, or the
    * choice (off, especially) would be overridden by the migration. */
   unsetenv("JSRF_WIDE_STRETCH"); options_set("JSRF_WIDE_STRETCH", NULL); }
+static const char *k_wsmode_choices[] = { "CLASSIFY", "SQUEEZE" };
+/* The getter reads the variable live, so the row shows the choice the
+ * next start will apply; the latch in nv2a_ws_squeeze_mode still holds
+ * the mode in effect until then. */
+static int  wsmode_get(intptr_t a)
+{ (void)a; const char *e = getenv("RECOMP_WS_MODE"); return (e && !strcmp(e, "squeeze")) ? 1 : 0; }
+static void wsmode_set(intptr_t a, int i)
+{ (void)a; setenv("RECOMP_WS_MODE", i ? "squeeze" : "classify", 1); options_set("RECOMP_WS_MODE", i ? "squeeze" : "classify"); }
+static int  wshud_get(intptr_t a)
+{ (void)a; const char *e = getenv("RECOMP_WS_HUD"); return !(e && e[0] == '0'); }
+static void wshud_set(intptr_t a, int on)
+{ (void)a; setenv("RECOMP_WS_HUD", on ? "1" : "0", 1); options_set("RECOMP_WS_HUD", on ? "1" : "0"); }
+static int  wshold_get(intptr_t a)
+{ (void)a; const char *e = getenv("RECOMP_WS_HOLD43"); return !(e && e[0] == '0'); }
+static void wshold_set(intptr_t a, int on)
+{ (void)a; setenv("RECOMP_WS_HOLD43", on ? "1" : "0", 1); options_set("RECOMP_WS_HOLD43", on ? "1" : "0"); }
 static const char *k_aniso_choices[] = { "OFF", "2X", "4X", "8X", "16X" };
 static const char *k_aniso_values[]  = { "0", "2", "4", "8", "16" };
 /* The stored choice (RECOMP_DK_ANISO in options.txt, exported to the
@@ -697,6 +713,9 @@ static void aniso_set(intptr_t a, int i)
 static const DkRow k_graphics_rows[] = {
     SECTION("PICTURE"),
     CHOICE("WIDESCREEN", "4:3 shows the game's picture at its own shape, with black bars at the sides. STRETCH fills the whole screen with the 4:3 picture stretched to fit. TRUE WIDE widens the camera instead, so the scene shows more at the sides with nothing stretched; the title screen stays 4:3. Applies at once; kept in the settings file and options.txt.", wide_get, wide_set, k_wide_choices),
+    CHOICE("WIDESCREEN MODE (RESTART)", "How the widescreen picture is made. CLASSIFY keeps the game's 4:3 picture and sorts each layer into wide or 4:3 by what it draws. SQUEEZE widens the camera and squeezes the picture to the screen's shape, moving the HUD pieces to the screen edges. The mode is read at start, so it applies from the next start. Kept in options.txt.", wsmode_get, wsmode_set, k_wsmode_choices),
+    CHECK("HUD AT SCREEN EDGES (RESTART)", "In SQUEEZE mode, move the health bar, gauge, spray count and the other HUD pieces out to the screen's edges instead of leaving them where the 4:3 picture had them. Off leaves them in the middle. The setting is read at start, so it applies from the next start. Kept in options.txt.", wshud_get, wshud_set),
+    CHECK("HOLD 4:3 SCREENS (RESTART)", "In SQUEEZE mode, keep menus, character select and the VS and graffiti setup screens at 4:3 instead of squeezing them. Off squeezes every screen. The setting is read at start, so it applies from the next start. Kept in options.txt.", wshold_get, wshold_set),
     CHOICE("TEXTURE ANISOTROPY (RESTART)", "Sharper textures at glancing angles, up to the chosen level. The renderer's samplers are built with it, so it applies from the next start. Kept in options.txt. Your options.txt aniso choice is honoured until you change this.", aniso_get, aniso_set, k_aniso_choices),
     SECTION("POST-PROCESSING"),
     CHOICE("CRT FILTER", "The texture of a CRT television over the picture: fine dark lines between the picture's rows and the colour grille a tube's mask makes, stronger towards MAX. Applies at once; kept in options.txt.", postcrt_get, postcrt_set, k_post_choices),
@@ -1939,6 +1958,9 @@ static void reset_apply(void)
     fpsdrw_set(0, 0);       /* show_fps_drw=0 */
     /* Graphics */
     wide_set(0, 1);         /* STRETCH: widescreen=1, stretch=1, the shipped file's filled screen */
+    wsmode_set(0, 0);       /* CLASSIFY: the shipped fresh-install default */
+    wshud_set(0, 1);        /* HUD at the screen edges: on unless RECOMP_WS_HUD=0 */
+    wshold_set(0, 1);       /* hold 4:3 screens: on unless RECOMP_WS_HOLD43=0 */
     aniso_set(0, 2);        /* 4X: the shipped aniso=4 */
     postcrt_set(0, 0);       /* post-processing off: the shipped defaults */
     postvig_set(0, 0);
