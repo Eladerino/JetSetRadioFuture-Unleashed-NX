@@ -93,7 +93,7 @@ int nv2a_backend_queue_report(char *buf, unsigned long n, double frames)
 
 #include "platform/nx_threads.h"
 
-enum { Q_WRAP = 0, Q_DRAW, Q_CLEAR, Q_FLIP, Q_STORE, Q_CALL };
+enum { Q_WRAP = 0, Q_DRAW, Q_CLEAR, Q_FLIP, Q_STORE, Q_CALL, Q_DRAWS };
 
 typedef struct {
     uint32_t type;
@@ -112,6 +112,16 @@ typedef struct { volatile uint32_t *word; uint32_t value, pad; } QStore;
 typedef struct { void (*fn)(void); uint64_t pad; } QCall;
 /* A draw: where its parts are in the record. */
 typedef struct { uint32_t idx_at, attrs_at, has_const, copied, idx16; } QDraw;  /* copied: attributes in the record */
+/* One draw inside a coalesced (Q_DRAWS) record: its own state prefix
+ * (shadow blocks, program/constant runs) and its own draw payload, laid
+ * out exactly as a single Q_DRAW record's bytes after its QHdr -- the
+ * QSubHdr takes the QHdr's place, same 16 bytes. draw_at and size are
+ * relative to this segment's start, so the payload offsets inside it
+ * (idx_at, attrs_at, the local direct pointers) need no fix-up when the
+ * segment is copied into the combined record: a slot byte at offset o
+ * lands at segment-relative offset o. nreg/nprog/nconst are this draw's
+ * own state counts, as the single record's QHdr carries them. */
+typedef struct { uint32_t draw_at, size; uint16_t nreg, nprog, nconst, pad; } QSubHdr;
 
 #define Q_REG_WORDS  (0x2000 / 4)
 #define Q_BLOCKS     (0x2000 / 64)
@@ -441,36 +451,46 @@ static uint32_t attr_elem(uint32_t type, uint32_t size)
     return type == 0 ? 4 : type == 2 ? 4 * size : type == 4 ? size : 2 * size;
 }
 
-static void q_draw(const Nv2aRawBatch *b)
+/* One draw's record, split for batching (RECOMP_PB_BATCH below): prep
+ * collects the state this draw owns, write assembles the record bytes.
+ * The split is structural only -- prep and write run back to back in the
+ * same q_draw call, so no state can move between them. regs_collect runs
+ * in prep: the dirty bits it clears belong to this draw, and the VP diffs
+ * are read-only against the sent state (the sent state advances in write,
+ * when runs_write copies the rows). */
+typedef struct {
+    uint16_t conv, local;
+    uint32_t nv, np, nd, nrun;
+    const uint8_t *run_lo[NV2A_RAW_ATTRS], *run_hi[NV2A_RAW_ATTRS];
+    size_t run_at[NV2A_RAW_ATTRS];
+    int of_run[NV2A_RAW_ATTRS];
+    size_t local_bytes;
+    int idx16, send_prog, send_const, send_attr;
+    size_t draw_at, size, idx_at, attrs_at, local_at;
+} QDrawPrep;
+
+static void q_draw_prep(const Nv2aRawBatch *b, QDrawPrep *p)
 {
-    uint16_t conv = b->attr_present & (uint16_t)~b->attr_direct;
+    uint32_t a, r;
+
+    memset(p, 0, sizeof *p);
+    p->conv = b->attr_present & (uint16_t)~b->attr_direct;
     /* What is copied into the record: inline vertices always; with
      * s_copy_vertices, the vertex arrays in guest memory too. */
-    uint16_t local = s_copy_vertices ? b->attr_direct : b->attr_direct & b->attr_direct_local;
-    uint32_t nv = b->vertex_count, np = (uint32_t)__builtin_popcount(conv);
-    uint32_t nd = (uint32_t)__builtin_popcount(b->attr_direct), a, v;
+    p->local = s_copy_vertices ? b->attr_direct : b->attr_direct & b->attr_direct_local;
+    p->nv = b->vertex_count;
+    p->np = (uint32_t)__builtin_popcount(p->conv);
+    p->nd = (uint32_t)__builtin_popcount(b->attr_direct);
     /* Inline vertex data: one byte range per attribute (ranges that touch
      * are merged), each from a 4-aligned start, as deko3d reads them. The
      * immediate-mode buffer keeps each attribute 128 KB apart, so one range
      * over all of them would copy the gaps. */
-    const uint8_t *run_lo[NV2A_RAW_ATTRS], *run_hi[NV2A_RAW_ATTRS];
-    size_t run_at[NV2A_RAW_ATTRS], local_bytes = 0;
-    int of_run[NV2A_RAW_ATTRS];
-    uint32_t nrun = 0, r;
-    size_t size, draw_at, idx_at, attrs_at, local_at, at;
-    int send_prog = 0, send_const = 0, send_attr;
-    /* RECOMP_QUEUE_IDX16: carry the indices pre-narrowed and pre-rebased
-     * when the back end would narrow them anyway (its isz decision is
-     * this same vertex_count test), halving the record's index segment. */
-    int idx16 = s_idx16 && nv <= 65536;
-    QDraw *qd;
-    uint8_t *rec, *big = NULL;
 
     regs_collect();
     if (b->vp_program && (!p_prog_ok || b->vp_prog_gen != p_prog_gen)) {
         uint32_t hi = b->vp_slots < Q_PROG_ROWS ? b->vp_slots : Q_PROG_ROWS;
         rows_diff(b->vp_program, (const uint32_t (*)[4])p_prog, 0, hi, &p_pr);
-        send_prog = 1;
+        p->send_prog = 1;
     }
     if (b->vp_consts && (!p_const_ok || b->vp_const_gen != p_const_gen)) {
         uint32_t lo = 0, hi = b->vp_const_count < Q_CONST_ROWS ? b->vp_const_count : Q_CONST_ROWS;
@@ -487,64 +507,170 @@ static void q_draw(const Nv2aRawBatch *b)
             rows_diff((const uint32_t (*)[4])b->vp_consts, (const uint32_t (*)[4])p_consts,
                       lo, hi, &p_cr);
         }
-        send_const = 1;
+        p->send_const = 1;
     }
-    send_attr = !p_attr_ok || b->attr_const_gen != p_attr_gen;
-    for (a = 0; local && a < NV2A_RAW_ATTRS; a++) {
+    p->send_attr = !p_attr_ok || b->attr_const_gen != p_attr_gen;
+    for (a = 0; p->local && a < NV2A_RAW_ATTRS; a++) {
         const uint8_t *lo, *hi;
-        if (!(local & (1u << a)))
+        if (!(p->local & (1u << a)))
             continue;
         lo = (const uint8_t *)((uintptr_t)b->direct[a].ptr & ~(uintptr_t)3);
-        hi = b->direct[a].ptr + (size_t)(nv ? nv - 1 : 0) * b->direct[a].stride
+        hi = b->direct[a].ptr + (size_t)(p->nv ? p->nv - 1 : 0) * b->direct[a].stride
            + attr_elem(b->direct[a].type, b->direct[a].size);
-        for (r = 0; r < nrun && !(lo <= run_hi[r] && run_lo[r] <= hi); r++) { }
-        if (r == nrun) {
-            run_lo[nrun] = lo;
-            run_hi[nrun] = hi;
-            nrun++;
+        for (r = 0; r < p->nrun && !(lo <= p->run_hi[r] && p->run_lo[r] <= hi); r++) { }
+        if (r == p->nrun) {
+            p->run_lo[p->nrun] = lo;
+            p->run_hi[p->nrun] = hi;
+            p->nrun++;
         } else {
-            if (lo < run_lo[r]) run_lo[r] = lo;
-            if (hi > run_hi[r]) run_hi[r] = hi;
+            if (lo < p->run_lo[r]) p->run_lo[r] = lo;
+            if (hi > p->run_hi[r]) p->run_hi[r] = hi;
         }
     }
-    for (r = 0; r + 1 < nrun; ) {       /* a range that grew may now touch another */
+    for (r = 0; r + 1 < p->nrun; ) {    /* a range that grew may now touch another */
         uint32_t q;
-        for (q = r + 1; q < nrun && !(run_lo[q] <= run_hi[r] && run_lo[r] <= run_hi[q]); q++) { }
-        if (q == nrun) {
+        for (q = r + 1; q < p->nrun && !(p->run_lo[q] <= p->run_hi[r] && p->run_lo[r] <= p->run_hi[q]); q++) { }
+        if (q == p->nrun) {
             r++;
             continue;
         }
-        if (run_lo[q] < run_lo[r]) run_lo[r] = run_lo[q];
-        if (run_hi[q] > run_hi[r]) run_hi[r] = run_hi[q];
-        run_lo[q] = run_lo[nrun - 1];
-        run_hi[q] = run_hi[nrun - 1];
-        nrun--;
+        if (p->run_lo[q] < p->run_lo[r]) p->run_lo[r] = p->run_lo[q];
+        if (p->run_hi[q] > p->run_hi[r]) p->run_hi[r] = p->run_hi[q];
+        p->run_lo[q] = p->run_lo[p->nrun - 1];
+        p->run_hi[q] = p->run_hi[p->nrun - 1];
+        p->nrun--;
         r = 0;
     }
-    for (a = 0; local && a < NV2A_RAW_ATTRS; a++)
-        if (local & (1u << a))
-            for (r = 0; r < nrun; r++)
-                if (b->direct[a].ptr >= run_lo[r] && b->direct[a].ptr <= run_hi[r]) {
-                    of_run[a] = (int)r;
+    for (a = 0; p->local && a < NV2A_RAW_ATTRS; a++)
+        if (p->local & (1u << a))
+            for (r = 0; r < p->nrun; r++)
+                if (b->direct[a].ptr >= p->run_lo[r] && b->direct[a].ptr <= p->run_hi[r]) {
+                    p->of_run[a] = (int)r;
                     break;
                 }
-    for (r = 0; r < nrun; r++) {
-        run_at[r] = local_bytes;
-        local_bytes += Q_ALIGN((size_t)(run_hi[r] - run_lo[r]));
+    for (r = 0; r < p->nrun; r++) {
+        p->run_at[r] = p->local_bytes;
+        p->local_bytes += Q_ALIGN((size_t)(p->run_hi[r] - p->run_lo[r]));
     }
 
-    draw_at = Q_ALIGN(state_size());
-    size = draw_at + sizeof(QDraw) + Q_ALIGN(B_HEAD) + Q_ALIGN((size_t)nd * B_DSZ)
-         + (send_attr ? sizeof b->attr_const : 0) + Q_ALIGN(sizeof(Nv2aRawBatch) - B_TAIL);
-    idx_at = size;
-    attrs_at = idx_at + Q_ALIGN((size_t)b->index_count * (idx16 ? 2 : 4));
-    local_at = attrs_at + Q_ALIGN((size_t)nv * np * 16);
-    size = local_at + local_bytes;
+    /* RECOMP_QUEUE_IDX16: carry the indices pre-narrowed and pre-rebased
+     * when the back end would narrow them anyway (its isz decision is
+     * this same vertex_count test), halving the record's index segment. */
+    p->idx16 = s_idx16 && p->nv <= 65536;
 
-    if (size > s_ring_bytes / 4) {
+    p->draw_at = Q_ALIGN(state_size());
+    p->size = p->draw_at + sizeof(QDraw) + Q_ALIGN(B_HEAD) + Q_ALIGN((size_t)p->nd * B_DSZ)
+         + (p->send_attr ? sizeof b->attr_const : 0) + Q_ALIGN(sizeof(Nv2aRawBatch) - B_TAIL);
+    p->idx_at = p->size;
+    p->attrs_at = p->idx_at + Q_ALIGN((size_t)b->index_count * (p->idx16 ? 2 : 4));
+    p->local_at = p->attrs_at + Q_ALIGN((size_t)p->nv * p->np * 16);
+    p->size = p->local_at + p->local_bytes;
+}
+
+static void q_draw_write(uint8_t *rec, const Nv2aRawBatch *b, const QDrawPrep *p)
+{
+    QDraw *qd;
+    uint32_t a, v;
+    uint32_t r;
+    size_t at;
+
+    at = state_write(rec, Q_DRAW, b);
+    if (p->send_prog) {
+        p_prog_gen = b->vp_prog_gen;
+        p_prog_ok = 1;
+    }
+    if (p->send_const) {
+        p_const_gen = b->vp_const_gen;
+        p_const_ok = 1;
+    }
+    if (at < p->draw_at)
+        memset(rec + at, 0, p->draw_at - at);
+    qd = (QDraw *)(rec + p->draw_at);
+    qd->idx_at = (uint32_t)p->idx_at;
+    qd->attrs_at = (uint32_t)p->attrs_at;
+    qd->has_const = (uint32_t)p->send_attr;
+    qd->copied = p->local;
+    qd->idx16 = (uint32_t)p->idx16;
+    at = p->draw_at + sizeof(QDraw);
+    memcpy(rec + at, b, B_HEAD);
+    at += Q_ALIGN(B_HEAD);
+    for (a = 0; a < NV2A_RAW_ATTRS; a++)
+        if (b->attr_direct & (1u << a)) {
+            memcpy(rec + at, &b->direct[a], B_DSZ);
+            if (p->local & (1u << a)) {
+                /* an offset into the record; the thread makes it a pointer */
+                const uint8_t *off = (const uint8_t *)(uintptr_t)
+                    (p->local_at + p->run_at[p->of_run[a]] + (size_t)(b->direct[a].ptr - p->run_lo[p->of_run[a]]));
+                memcpy(rec + at, &off, sizeof off);
+            }
+            at += B_DSZ;
+        }
+    at = Q_ALIGN(at);
+    if (p->send_attr) {
+        memcpy(rec + at, b->attr_const, sizeof b->attr_const);
+        memcpy(p_attr_const, b->attr_const, sizeof p_attr_const);
+        p_attr_gen = b->attr_const_gen;
+        p_attr_ok = 1;
+        at += sizeof b->attr_const;
+    }
+    memcpy(rec + at, (const uint8_t *)b + B_TAIL, sizeof(Nv2aRawBatch) - B_TAIL);
+    if (b->indices_raw16) {
+        /* The executor kept them 16-bit (RECOMP_PB_U16IDX): a range of at
+         * most 65536 vertices, so idx16 holds whenever the switch is on. */
+        const uint16_t *ix = (const uint16_t *)(const void *)b->indices;
+        if (p->idx16) {
+            uint16_t *o = (uint16_t *)(rec + p->idx_at);
+            if (b->index_base)
+                nv2a_u16_rebase(ix, b->index_count, b->index_base, o);
+            else
+                memcpy(o, ix, (size_t)b->index_count * 2);
+            st_idx_bytes += (size_t)b->index_count * 2;
+        } else {
+            uint32_t *o = (uint32_t *)(rec + p->idx_at), ii;
+            for (ii = 0; ii < b->index_count; ii++)
+                o[ii] = ix[ii];         /* index_base still to subtract */
+            st_idx_bytes += (size_t)b->index_count * 4;
+        }
+    } else if (p->idx16) {
+        uint16_t *o = (uint16_t *)(rec + p->idx_at);
+        uint32_t ii;
+        for (ii = 0; ii < b->index_count; ii++)
+            o[ii] = (uint16_t)(b->indices[ii] - b->index_base);
+        st_idx_bytes += (size_t)b->index_count * 2;
+    } else {
+        memcpy(rec + p->idx_at, b->indices, (size_t)b->index_count * 4);
+        st_idx_bytes += (size_t)b->index_count * 4;
+    }
+    if (p->np) {
+        float *o = (float *)(rec + p->attrs_at);
+        uint32_t slot[NV2A_RAW_ATTRS], k;
+        for (a = 0, k = 0; a < NV2A_RAW_ATTRS; a++)
+            if (p->conv & (1u << a))
+                slot[k++] = a * 4;
+        for (v = 0; v < p->nv; v++) {
+            const float *in = b->attrs + (size_t)v * NV2A_RAW_ATTRS * 4;
+            for (k = 0; k < p->np; k++, o += 4)
+                memcpy(o, in + slot[k], 16);
+        }
+        st_attr_bytes += (size_t)p->nv * p->np * 16;
+    }
+    for (r = 0; r < p->nrun; r++)
+        memcpy(rec + p->local_at + p->run_at[r], p->run_lo[r], (size_t)(p->run_hi[r] - p->run_lo[r]));
+    st_vtx_bytes += p->local_bytes;
+    ((QHdr *)rec)->size = (uint32_t)p->size;
+}
+
+/* Today's single-record path, on a prepped draw: the oversize record is
+ * built aside and made on the executor thread, once the queue thread is
+ * idle; anything else goes into the ring and is committed as one record. */
+static void q_draw_emit(const Nv2aRawBatch *b, const QDrawPrep *p)
+{
+    uint8_t *rec, *big = NULL;
+
+    if (p->size > s_ring_bytes / 4) {
         /* Too big for the ring: built aside and made here, once the thread
          * is idle (it then touches neither its copies nor the back end). */
-        rec = big = (uint8_t *)malloc(size);     /* 16-aligned, as records need */
+        rec = big = (uint8_t *)malloc(p->size);     /* 16-aligned, as records need */
         if (!rec) {
             /* The state taken for it must still reach the thread: send it
              * all again with the next record. */
@@ -557,92 +683,9 @@ static void q_draw(const Nv2aRawBatch *b)
         prod_wait(W_ALL, p_head);
         st_big++;
     } else {
-        rec = q_reserve(size);
+        rec = q_reserve(p->size);
     }
-    at = state_write(rec, Q_DRAW, b);
-    if (send_prog) {
-        p_prog_gen = b->vp_prog_gen;
-        p_prog_ok = 1;
-    }
-    if (send_const) {
-        p_const_gen = b->vp_const_gen;
-        p_const_ok = 1;
-    }
-    if (at < draw_at)
-        memset(rec + at, 0, draw_at - at);
-    qd = (QDraw *)(rec + draw_at);
-    qd->idx_at = (uint32_t)idx_at;
-    qd->attrs_at = (uint32_t)attrs_at;
-    qd->has_const = (uint32_t)send_attr;
-    qd->copied = local;
-    qd->idx16 = (uint32_t)idx16;
-    at = draw_at + sizeof(QDraw);
-    memcpy(rec + at, b, B_HEAD);
-    at += Q_ALIGN(B_HEAD);
-    for (a = 0; a < NV2A_RAW_ATTRS; a++)
-        if (b->attr_direct & (1u << a)) {
-            memcpy(rec + at, &b->direct[a], B_DSZ);
-            if (local & (1u << a)) {
-                /* an offset into the record; the thread makes it a pointer */
-                const uint8_t *off = (const uint8_t *)(uintptr_t)
-                    (local_at + run_at[of_run[a]] + (size_t)(b->direct[a].ptr - run_lo[of_run[a]]));
-                memcpy(rec + at, &off, sizeof off);
-            }
-            at += B_DSZ;
-        }
-    at = Q_ALIGN(at);
-    if (send_attr) {
-        memcpy(rec + at, b->attr_const, sizeof b->attr_const);
-        memcpy(p_attr_const, b->attr_const, sizeof p_attr_const);
-        p_attr_gen = b->attr_const_gen;
-        p_attr_ok = 1;
-        at += sizeof b->attr_const;
-    }
-    memcpy(rec + at, (const uint8_t *)b + B_TAIL, sizeof(Nv2aRawBatch) - B_TAIL);
-    if (b->indices_raw16) {
-        /* The executor kept them 16-bit (RECOMP_PB_U16IDX): a range of at
-         * most 65536 vertices, so idx16 holds whenever the switch is on. */
-        const uint16_t *ix = (const uint16_t *)(const void *)b->indices;
-        if (idx16) {
-            uint16_t *o = (uint16_t *)(rec + idx_at);
-            if (b->index_base)
-                nv2a_u16_rebase(ix, b->index_count, b->index_base, o);
-            else
-                memcpy(o, ix, (size_t)b->index_count * 2);
-            st_idx_bytes += (size_t)b->index_count * 2;
-        } else {
-            uint32_t *o = (uint32_t *)(rec + idx_at), ii;
-            for (ii = 0; ii < b->index_count; ii++)
-                o[ii] = ix[ii];         /* index_base still to subtract */
-            st_idx_bytes += (size_t)b->index_count * 4;
-        }
-    } else if (idx16) {
-        uint16_t *o = (uint16_t *)(rec + idx_at);
-        uint32_t ii;
-        for (ii = 0; ii < b->index_count; ii++)
-            o[ii] = (uint16_t)(b->indices[ii] - b->index_base);
-        st_idx_bytes += (size_t)b->index_count * 2;
-    } else {
-        memcpy(rec + idx_at, b->indices, (size_t)b->index_count * 4);
-        st_idx_bytes += (size_t)b->index_count * 4;
-    }
-    if (np) {
-        float *o = (float *)(rec + attrs_at);
-        uint32_t slot[NV2A_RAW_ATTRS], k;
-        for (a = 0, k = 0; a < NV2A_RAW_ATTRS; a++)
-            if (conv & (1u << a))
-                slot[k++] = a * 4;
-        for (v = 0; v < nv; v++) {
-            const float *in = b->attrs + (size_t)v * NV2A_RAW_ATTRS * 4;
-            for (k = 0; k < np; k++, o += 4)
-                memcpy(o, in + slot[k], 16);
-        }
-        st_attr_bytes += (size_t)nv * np * 16;
-    }
-    for (r = 0; r < nrun; r++)
-        memcpy(rec + local_at + run_at[r], run_lo[r], (size_t)(run_hi[r] - run_lo[r]));
-    st_vtx_bytes += local_bytes;
-    ((QHdr *)rec)->size = (uint32_t)size;
+    q_draw_write(rec, b, p);
     if (big) {
         q_run(big);
         free(big);
@@ -652,7 +695,135 @@ static void q_draw(const Nv2aRawBatch *b)
      * guest memory later, and those the title does not rewrite behind a
      * fence it has just seen pass -- at worst a texture changed that moment
      * shows its new contents a frame early. So releases do not wait for it. */
-    q_commit(size, !s_copy_vertices);
+    q_commit(p->size, !s_copy_vertices);
+}
+
+/* RECOMP_PB_BATCH: record coalescing, Shape A (LEVEL3-LEVERS-DESIGN.md
+ * §3.2, §3.5). Default off: 0 (or absent) is today's behaviour
+ * byte-for-byte, one queue record per draw. 1 stages up to PB_BATCH_MAX
+ * consecutive completed draws and hands them over in one Q_DRAWS ring
+ * record: one QHdr, one q_reserve/q_commit pair for the group, each draw
+ * keeping its own state snapshot, index segment and vertex range.
+ * Shape B (merging guest draws into one GPU draw) is CLOSED and is not
+ * built: the renderer still makes one dk_draw_raw_body call and one
+ * dkCmdBufDrawIndexed per staged draw, in submission order, and draw
+ * order is unchanged by construction (the staging area is a FIFO).
+ *
+ * Each staged draw is the exact record bytes q_draw would have built for
+ * it alone (state prefix, draw payload, indices, converted attributes,
+ * local vertex ranges), held in a slot until a flush point -- so the
+ * per-draw describe_state invariant holds: describe_state ran once per
+ * draw in raw_batch, before the draw reached q_draw, and the VP-constant
+ * generation chain (gen_handed / dirty_lo/hi) advances per draw exactly
+ * as it does unbatched. Nothing is re-copied at flush: the slot bytes
+ * move into the ring once, behind one QSubHdr each. Payloads are staged
+ * by reference where the record holds them by reference (guest vertex
+ * arrays are read later, as today); only the record bytes themselves --
+ * the same copies q_draw makes for a single record -- are staged.
+ *
+ * The switch is read once, like the other switches here. The explicit
+ * "1" test is the default-off form (see the note on texplain_on in
+ * nv2a_pb_exec_dk.c): nv2a_perf_switch would default it on. */
+static int pb_batch_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_BATCH");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
+/* Staging: at most 8 draws, each no larger than one 16 KB slot. A draw
+ * that does not fit its slot is handed over on today's single-record
+ * path instead (after flushing what is staged, so order is kept). */
+enum { PB_BATCH_MAX = 8 };
+enum { PB_BATCH_SLOT = 16u << 10 };
+
+static uint8_t s_batch_slot[PB_BATCH_MAX][PB_BATCH_SLOT];
+static uint32_t s_batch_size[PB_BATCH_MAX];
+static uint32_t s_batch_draw_at[PB_BATCH_MAX];
+static int s_batch_n;
+
+/* Hand the staged draws over in one Q_DRAWS record, in submission order.
+ * A no-op when nothing is staged, so the flush points below cost nothing
+ * with batching off. */
+static void pb_batch_flush(void)
+{
+    uint8_t *rec;
+    size_t total = sizeof(QHdr), at;
+    int k;
+
+    if (!s_batch_n)
+        return;
+    for (k = 0; k < s_batch_n; k++)
+        total += s_batch_size[k];
+    if (total > s_ring_bytes / 4) {
+        /* A tiny ring (RECOMP_QUEUE_RING_KB): the group does not fit the
+         * oversize rule, so hand the staged draws over one at a time,
+         * byte-identical to the records q_draw would have built. */
+        for (k = 0; k < s_batch_n; k++) {
+            rec = q_reserve(s_batch_size[k]);
+            memcpy(rec, s_batch_slot[k], s_batch_size[k]);
+            q_commit(s_batch_size[k], !s_copy_vertices);
+        }
+        s_batch_n = 0;
+        return;
+    }
+    rec = q_reserve(total);
+    memset(rec, 0, sizeof(QHdr));
+    ((QHdr *)rec)->type = Q_DRAWS;
+    ((QHdr *)rec)->size = (uint32_t)total;
+    at = sizeof(QHdr);
+    for (k = 0; k < s_batch_n; k++) {
+        const QHdr *sh = (const QHdr *)s_batch_slot[k];
+        QSubHdr *sub = (QSubHdr *)(rec + at);
+        sub->draw_at = s_batch_draw_at[k];
+        sub->size = s_batch_size[k];
+        sub->nreg = sh->nreg;
+        sub->nprog = sh->nprog;
+        sub->nconst = sh->nconst;
+        sub->pad = 0;
+        memcpy(rec + at + sizeof(QSubHdr), s_batch_slot[k] + sizeof(QHdr),
+               s_batch_size[k] - sizeof(QHdr));
+        at += s_batch_size[k];
+    }
+    s_batch_n = 0;
+    q_commit(total, !s_copy_vertices);
+}
+
+static void q_draw_single(const Nv2aRawBatch *b)
+{
+    QDrawPrep p;
+
+    q_draw_prep(b, &p);
+    q_draw_emit(b, &p);
+}
+
+static void q_draw(const Nv2aRawBatch *b)
+{
+    QDrawPrep p;
+
+    if (!pb_batch_on()) {
+        q_draw_single(b);
+        return;
+    }
+    q_draw_prep(b, &p);
+    if (p.size > PB_BATCH_SLOT) {
+        /* Too big to stage: hand over what is staged first, so this
+         * draw is made after them, then today's single-record path. */
+        pb_batch_flush();
+        q_draw_emit(b, &p);
+        return;
+    }
+    if (s_batch_n == PB_BATCH_MAX)
+        pb_batch_flush();
+    q_draw_write(s_batch_slot[s_batch_n], b, &p);
+    s_batch_size[s_batch_n] = (uint32_t)p.size;
+    s_batch_draw_at[s_batch_n] = (uint32_t)p.draw_at;
+    if (++s_batch_n == PB_BATCH_MAX)
+        pb_batch_flush();
 }
 
 static void q_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
@@ -662,6 +833,9 @@ static void q_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     uint8_t *rec;
     QClear *c;
 
+    /* A clear is its own queue record and must order after prior draws:
+     * hand over any staged draws first (RECOMP_PB_BATCH flush point). */
+    pb_batch_flush();
     regs_collect();
     size = Q_ALIGN(state_size()) + Q_ALIGN(sizeof(QClear));
     rec = q_reserve(size);
@@ -687,6 +861,9 @@ static void q_flip(void)
     size_t size;
     uint8_t *rec;
 
+    /* The frame's draws go out before the flip (RECOMP_PB_BATCH flush
+     * point); the flip record itself is built after them. */
+    pb_batch_flush();
     prod_wait(W_FLIPS, 0);              /* no more than s_flip_limit frames behind */
     if (flipq_on_q()) {                 /* FLIPQ counters 3 + 6 */
         int flips = __atomic_load_n(&s_flips, __ATOMIC_SEQ_CST);
@@ -716,12 +893,17 @@ static void q_flip(void)
 
 static int q_surface_at(uint32_t va, uint32_t bytes)
 {
+    /* The 2D copy waits until the thread is idle and reads the surface
+     * directly: staged draws must be committed (and drained) first
+     * (RECOMP_PB_BATCH flush point). */
+    pb_batch_flush();
     prod_wait(W_ALL, p_head);
     return s_inner->surface_at ? s_inner->surface_at(va, bytes) : 0;
 }
 
 static int q_written(uint32_t va, uint32_t bytes)
 {
+    pb_batch_flush();                   /* as in q_surface_at above */
     prod_wait(W_ALL, p_head);
     return s_inner->written(va, bytes);
 }
@@ -735,14 +917,20 @@ void nv2a_backend_queue_sync(int all)
 {
     if (!s_on)
         return;
+    /* Staged draws are not in the ring yet, so the wait below (on p_head /
+     * p_need) would not cover them: hand them over first (RECOMP_PB_BATCH
+     * flush point -- this is the NOP-trap drain path). */
+    pb_batch_flush();
     q_flush();
     prod_wait(all ? W_ALL : W_SYNC, all ? p_head : p_need);
 }
 
 void nv2a_backend_queue_flush(void)
 {
-    if (s_on)
+    if (s_on) {
+        pb_batch_flush();               /* staged draws first, then the ring */
         q_flush();
+    }
 }
 
 /* Nothing queued that touches guest memory: a store or call can be made now. */
@@ -757,6 +945,10 @@ void nv2a_backend_queue_store(volatile uint32_t *word, uint32_t value)
     QStore *st;
     size_t size = sizeof(QHdr) + sizeof(QStore);
 
+    /* A semaphore release must not overtake staged draws: hand them over
+     * first, so p_need (which now_ok reads) is past them and the store is
+     * gated on the draws it fences (RECOMP_PB_BATCH flush point). */
+    pb_batch_flush();
     if (!s_on || now_ok()) {
         __atomic_store_n((uint32_t *)word, value, __ATOMIC_RELEASE);
         st_stores_now++;
@@ -792,6 +984,9 @@ void nv2a_backend_queue_call(void (*fn)(void))
     QCall *c;
     size_t size = sizeof(QHdr) + sizeof(QCall);
 
+    /* A queued call runs on the queue thread after prior records: staged
+     * draws precede it (RECOMP_PB_BATCH flush point). */
+    pb_batch_flush();
     if (!s_on || now_ok()) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         fn();
@@ -827,7 +1022,12 @@ static size_t runs_apply(const uint8_t *rec, size_t at, uint32_t nruns, uint8_t 
     return at;
 }
 
-static void run_draw(const uint8_t *rec, size_t draw_at)
+/* `base` is what the record-relative offsets inside the draw resolve
+ * against: the record itself for a single Q_DRAW, the sub-draw segment's
+ * start for a draw inside a coalesced Q_DRAWS record (whose payload
+ * offsets are segment-relative). The head/tail/descriptor reads below
+ * use draw_at against rec in both cases. */
+static void run_draw(const uint8_t *rec, size_t draw_at, const uint8_t *base)
 {
     const QDraw *qd = (const QDraw *)(rec + draw_at);
     Nv2aRawBatch bb;
@@ -855,17 +1055,17 @@ static void run_draw(const uint8_t *rec, size_t draw_at)
 
     nv = bb.vertex_count;
     conv = bb.attr_present & (uint16_t)~bb.attr_direct;
-    bb.indices = (const uint32_t *)(rec + qd->idx_at);
+    bb.indices = (const uint32_t *)(base + qd->idx_at);
     for (a = 0; a < NV2A_RAW_ATTRS; a++)
         if (bb.attr_direct & qd->copied & (1u << a))
-            bb.direct[a].ptr = rec + (uintptr_t)bb.direct[a].ptr;
+            bb.direct[a].ptr = base + (uintptr_t)bb.direct[a].ptr;
     if ((s_inner->flags & NV2A_BACKEND_RAW_PACKED) && (s_inner->flags & NV2A_BACKEND_RAW_DIRECT)) {
         /* As packed: the back end reads them so. */
-        bb.attrs = (const float *)(rec + qd->attrs_at);
+        bb.attrs = (const float *)(base + qd->attrs_at);
         bb.attrs_packed = 1;
     } else if (conv || !(s_inner->flags & NV2A_BACKEND_RAW_DIRECT)) {
         /* Back to [vertex][attribute], where the back end reads it. */
-        const float *src = (const float *)(rec + qd->attrs_at);
+        const float *src = (const float *)(base + qd->attrs_at);
         uint32_t slot[NV2A_RAW_ATTRS], np = 0, k;
         for (a = 0; a < NV2A_RAW_ATTRS; a++)
             if (conv & (1u << a))
@@ -920,8 +1120,31 @@ static void q_run(const uint8_t *rec)
     at = runs_apply(rec, at, h->nconst, (uint8_t *)c_consts, Q_CONST_ROWS);
     switch (h->type) {
     case Q_DRAW:
-        run_draw(rec, Q_ALIGN(at));
+        run_draw(rec, Q_ALIGN(at), rec);
         break;
+    case Q_DRAWS: {
+        /* Coalesced record (RECOMP_PB_BATCH): N draws in one envelope,
+         * each with its own state prefix and its own payload. Applied
+         * and drawn in order, exactly as N single records would be --
+         * the per-draw state snapshots are what make the coalescing
+         * safe across state changes between draws. */
+        size_t sat = sizeof(QHdr);
+        while (sat < h->size) {
+            const QSubHdr *sub = (const QSubHdr *)(rec + sat);
+            const QBlock *sb = (const QBlock *)(rec + sat + sizeof(QSubHdr));
+            size_t rat;
+            uint32_t si;
+            for (si = 0; si < sub->nreg; si++)
+                memcpy(c_regs + (sb[si].idx & (Q_BLOCKS - 1)) * 16, sb[si].w, 64);
+            rat = sat + sizeof(QSubHdr) + (size_t)sub->nreg * sizeof(QBlock);
+            rat = runs_apply(rec, rat, sub->nprog, (uint8_t *)c_prog, Q_PROG_ROWS);
+            rat = runs_apply(rec, rat, sub->nconst, (uint8_t *)c_consts, Q_CONST_ROWS);
+            (void)rat;      /* draw_at comes from the sub-header, not the walk */
+            run_draw(rec, sat + sub->draw_at, rec + sat);
+            sat += sub->size;
+        }
+        break;
+    }
     case Q_CLEAR: {
         const QClear *c = (const QClear *)(rec + Q_ALIGN(at));
         s_inner->clear(&c->s, c->has_rs ? &c->rs : NULL, c->flags, c->argb, c->zs);
