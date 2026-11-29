@@ -5551,6 +5551,366 @@ void sub_00153FE0(void)
     ws_widen_culling(cam);
 }
 
+/* ---- widescreen squeeze: HUD scopes -----------------------------------------
+ * Port of Miggas's jsrf_widescreen.c HUD machinery to DK, adapted where the
+ * two hosts differ:
+ *  - No HUD scale (no RECOMP_HUD_SCALE / RECOMP_HUD on DK): hud_mod() and
+ *    the ZBiasMark branches are gone; the macro gate is ws_hud_on() alone.
+ *  - No generated D3D8_D3DDevice_SetScreenSpaceOffset to call: the +-3
+ *    anchors move the screen-space offset by injecting a VP_OFFSET method
+ *    into the pushbuffer ring (ws_inject_vp_offset, O1 proof section 5.3),
+ *    stream-ordered with the draws it must shift. The injection never
+ *    writes the device cache, so the cache always holds the base offset
+ *    and enter/leave inject absolute values (base + screen*extra).
+ *  - xbox_WidescreenK() is ws_current_k(): the shape factor on a wide
+ *    scene in squeeze mode, 1.0 in classify mode and on 4:3-held screens.
+ *  - The split-screen window is the renderer's (nv2a_ws_split, 200 ms).
+ * The F9-gated [SPRITE] diagnostic is NOT ported: there is no F9 on
+ * Switch, and porting it needs a different trigger. */
+extern int nv2a_ws_hud_on(void);
+extern int nv2a_ws_split(void);
+
+/* The squeeze factor in force for draws right now: the shape factor on a
+ * wide scene in squeeze mode, 1.0 in classify mode and on 4:3-held screens. */
+static float ws_current_k(void)
+{
+    if (!nv2a_ws_squeeze_mode() || !nv2a_wide_scene())
+        return 1.0f;
+    return nv2a_wide_squeeze();
+}
+
+/* Guest pixels added at each side by the shape shown now. */
+static float ws_half_extra(void)
+{
+    float k = ws_current_k();
+    if (!(k > 0.2f && k < 0.9999f))
+        return 0.0f;
+    /* Split screen: each view is squeezed about its own middle, which
+     * already moves its HUD outwards by half of this; the other half puts
+     * each piece as far from the screen's edge (or the middle line) as the
+     * 4:3 game had it. */
+    return (320.0f / k - 320.0f) * (nv2a_ws_split() ? 0.5f : 1.0f);
+}
+
+static int ws_flag(const char *name)
+{
+    const char *e = getenv(name);
+    return !(e && e[0] == '0');
+}
+
+/* The HUD moves to the screen edges only when the env latch, squeeze mode
+ * and a live wide scene all hold; the log fires when that first becomes
+ * true, so classify mode never prints it. */
+static int ws_hud_on(void)
+{
+    static int said;
+    int on = nv2a_ws_hud_on() && nv2a_ws_squeeze_mode() && nv2a_wide_scene();
+    if (on && !said) {
+        said = 1;
+        fprintf(stderr, "[WS] HUD at the screen edges (RECOMP_WS_HUD=0: in the middle)\n");
+    }
+    return on;
+}
+
+/* The 1 px edge extension (anchor 9): independent of widescreen. */
+static int ws_edge_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = ws_flag("RECOMP_GL_EDGE");
+    return on;
+}
+
+/* The cutscene black bars can be left out (RECOMP_LETTERBOX=0 folds each
+ * bar's quad into a point). Default on. */
+static int ws_letterbox_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = ws_flag("RECOMP_LETTERBOX");
+        if (!on)
+            fprintf(stderr, "[WS] cutscene black bars left out (RECOMP_LETTERBOX=0)\n");
+    }
+    return on;
+}
+
+/* ---- HUD anchors ------------------------------------------------------------
+ * -1 left, +1 right: sprite quads moved by the anchor when queued.
+ * -3, +3: the function also draws directly; the device screen-space offset
+ *         is moved while it runs (sprites it queues are not moved twice).
+ *  9: letterbox bars: widened by 1/k about the middle at queue time. */
+static const struct { uint32_t addr; int anchor; } ws_hud[] = {
+    { 0x001060B0u,  1 },    /* health bar and border */
+    { 0x0010D480u,  1 },    /* lower-right gauge and numbers */
+    { 0x0010DC60u,  3 },    /* spray can (3D), "x" and count */
+    { 0x00109B70u,  3 },    /* boost-ready icon (3D) */
+    { 0x000FFFD0u, -1 },    /* trick count and score rows */
+    { 0x00101F20u, -3 },    /* trick name */
+    { 0x001045D0u, -1 },    /* the trick name's text, sliding in */
+    { 0x00102DB0u,  3 },    /* VS race position ("1 ST") */
+    { 0x00103AE0u,  3 },    /* VS lap count ("3/3 LAP") */
+    { 0x000F7720u,  9 },    /* letterbox bars (cutscenes, dialogue) */
+    { 0x000F7990u,  9 },    /* the bars opening and closing */
+};
+
+typedef struct { int anchor, changed, prev_screen; float x, y, extra; uint32_t addr; } WsScope;
+static RECOMP_TLS WsScope ws_stack[32];
+static RECOMP_TLS int ws_depth;
+static RECOMP_TLS int ws_screen;    /* anchor the screen offset currently has */
+
+/* Enqueue a VP_OFFSET method write (0x0A20 + 4 floats) into the pushbuffer
+ * ring from the game thread, exactly as the guest's own SetScreenSpaceOffset
+ * does (O1 proof section 5.3). Returns 1 if the 5 words landed, 0 if a
+ * guard skipped the injection (write nothing, advance nothing): wrap
+ * (ptr + 20 past the ring end) or space (the make-space entry condition
+ * fails). Never calls KickOff: the next KickOff covers the injected words
+ * in stream order. z/w are 0.0f, not the +0x9F0/+0x9F4 cache slots -- those
+ * are other device fields (+0x9F0 is a 4.0f divisor), and the game's
+ * viewport offset z/w are 0 in practice. */
+static int ws_inject_vp_offset(float x, float y)
+{
+    uint32_t device, slot, ptr, end, p34, cur;
+    device = MEM32(0x19DCE0u);
+    if (device < 0x10000u || device + 0x35Cu >= (64u << 20))
+        return 0;
+    slot = (MEM32(device + 8u) & 0x4u) ? device + 0x35Cu : device + 0x00u;
+    ptr = MEM32(slot);
+    end = MEM32(device + 0x30u);
+    if (ptr < 0x10000u || ptr + 20u > end || end < 0x10000u || end >= (64u << 20))
+        return 0;
+    p34 = MEM32(device + 0x34u);
+    if (p34 < 0x10000u || p34 >= (64u << 20))
+        return 0;
+    cur = MEM32(p34);
+    if ((end - (ptr + 20u)) < (end - cur))
+        return 0;
+    MEMW32(ptr + 0u, 0x100A20u);   /* header: method 0x0A20, count 4, increasing */
+    MEMWF(ptr + 4u, x);
+    MEMWF(ptr + 8u, y);
+    MEMWF(ptr + 12u, 0.0f);
+    MEMWF(ptr + 16u, 0.0f);
+    MEMW32(slot, ptr + 20u);
+    return 1;
+}
+
+/* Once per HUD function: the move its scope applies, in guest pixels. */
+static void ws_log_enter(uint32_t addr, int anchor, float moved)
+{
+    static uint32_t said[16];
+    static int nsaid;
+    int i;
+    if (moved == 0.0f)
+        return;
+    for (i = 0; i < nsaid; i++)
+        if (said[i] == addr)
+            return;
+    if (nsaid >= 16)
+        return;
+    said[nsaid++] = addr;
+    fprintf(stderr, "[WS] HUD function %08X anchor %+d moved %+.2f px\n", addr, anchor, moved);
+}
+
+static void ws_enter(uint32_t addr)
+{
+    WsScope *s;
+    unsigned k;
+    int anchor = 0;
+    if (ws_depth >= 32) {
+        ws_depth++;
+        return;
+    }
+    s = &ws_stack[ws_depth++];
+    for (k = 0; k < sizeof ws_hud / sizeof ws_hud[0]; ++k)
+        if (ws_hud[k].addr == addr)
+            anchor = ws_hud[k].anchor;
+    s->anchor = anchor;
+    s->addr = addr;
+    s->changed = 0;
+    s->prev_screen = ws_screen;
+    s->x = 0.0f; s->y = 0.0f; s->extra = 0.0f;
+    if (anchor == 3 || anchor == -3) {
+        uint32_t device = MEM32(0x19DCE0u);
+        int screen = anchor / 3;
+        float extra = ws_hud_on() ? ws_half_extra() : 0.0f;
+        if (device && screen != ws_screen && extra != 0.0f) {
+            /* The injection never writes the device cache, so the cache
+             * always holds the base offset; enter injects the absolute
+             * base + screen*extra. x is cache - 0.53125 (the game's own
+             * SetScreenSpaceOffset writes arg + bias into the cache, so
+             * the method-level value is cache - bias); y is cache as-is
+             * (grounding item 5). If the bias direction is wrong the
+             * shift is off by 0.53 px in x -- below the visual threshold
+             * for a 3 px move. */
+            float bx = MEMF(device + 0x9E8u) - MEMF(0x19A040u);
+            float by = MEMF(device + 0x9ECu);
+            float nx = bx + (float)(screen - ws_screen) * extra;
+            s->x = bx; s->y = by; s->extra = extra;
+            if (ws_inject_vp_offset(nx, by)) {
+                s->changed = 1;
+                ws_screen = screen;
+                ws_log_enter(addr, anchor, (float)(screen - s->prev_screen) * extra);
+            }
+        }
+    } else if (anchor == 1 || anchor == -1) {
+        float extra = ws_hud_on() ? ws_half_extra() : 0.0f;
+        if (extra != 0.0f)
+            ws_log_enter(addr, anchor, (float)anchor * extra);
+    }
+}
+
+static void ws_leave(void)
+{
+    WsScope *s;
+    if (ws_depth <= 0)
+        return;
+    if (--ws_depth >= 32)
+        return;
+    s = &ws_stack[ws_depth];
+    if (s->changed) {
+        /* Restore the outer scope's absolute offset. The restore is a
+         * fresh injection; if its guards skip it, the shift persists for
+         * the rest of the frame (O1 section 6.1) and ws_screen keeps the
+         * shifted value, which still describes the stream. */
+        if (ws_inject_vp_offset(s->x + (float)s->prev_screen * s->extra, s->y))
+            ws_screen = s->prev_screen;
+    }
+}
+
+#define WS_HUD_SCOPE(name, addr) \
+    extern void name##_gen(void); \
+    void name(void) \
+    { \
+        if (!ws_hud_on()) { name##_gen(); return; } \
+        ws_enter(addr); \
+        name##_gen(); \
+        ws_leave(); \
+    }
+/* One per line as well as inside the macro: the pipeline's manual_scan finds
+ * wrapped functions by these declarations, and emits each body as sub_X_gen
+ * only if it sees one. */
+extern void sub_001060B0_gen(void);
+extern void sub_0010D480_gen(void);
+extern void sub_0010DC60_gen(void);
+extern void sub_00109B70_gen(void);
+extern void sub_000FFFD0_gen(void);
+extern void sub_00101F20_gen(void);
+extern void sub_001045D0_gen(void);
+extern void sub_00102DB0_gen(void);
+extern void sub_00103AE0_gen(void);
+WS_HUD_SCOPE(sub_001060B0, 0x001060B0u)
+WS_HUD_SCOPE(sub_0010D480, 0x0010D480u)
+WS_HUD_SCOPE(sub_0010DC60, 0x0010DC60u)
+WS_HUD_SCOPE(sub_00109B70, 0x00109B70u)
+WS_HUD_SCOPE(sub_000FFFD0, 0x000FFFD0u)
+WS_HUD_SCOPE(sub_00101F20, 0x00101F20u)
+WS_HUD_SCOPE(sub_001045D0, 0x001045D0u)
+WS_HUD_SCOPE(sub_00102DB0, 0x00102DB0u)
+WS_HUD_SCOPE(sub_00103AE0, 0x00103AE0u)
+
+#define WS_EDGE_SCOPE(name, addr) \
+    extern void name##_gen(void); \
+    void name(void) \
+    { \
+        if (!ws_edge_on() && ws_letterbox_on()) { name##_gen(); return; } \
+        ws_enter(addr); \
+        name##_gen(); \
+        ws_leave(); \
+    }
+extern void sub_000F7720_gen(void);
+extern void sub_000F7990_gen(void);
+WS_EDGE_SCOPE(sub_000F7720, 0x000F7720u)
+WS_EDGE_SCOPE(sub_000F7990, 0x000F7990u)
+
+/* Sprite quad submission (the quad-batch interface): copies one quad of 4
+ * vertices, 32 bytes each, x first, to the batch's write pointer at
+ * this+0x1C and advances it by 0x80. stdcall, `this` first. */
+extern void sub_0015A880_gen(void);
+extern void sub_0015A560_gen(void);
+static void ws_sprite_queue(void)
+{
+    uint32_t obj, before, v;
+    int anchor;
+    float extra;
+    if (ws_depth <= 0 || ws_depth > 32) {
+        sub_0015A880_gen();
+        return;
+    }
+    anchor = ws_stack[ws_depth - 1].anchor;
+    if (anchor != 9 && !ws_hud_on()) {
+        sub_0015A880_gen();
+        return;
+    }
+    obj = MEM32(g_esp + 4);
+    before = MEM32(obj + 0x1C);
+    sub_0015A880_gen();
+    if (anchor == 9) {                  /* letterbox bars */
+        /* Widened by 1/k about the middle while widescreen is on, so they
+         * reach the edges even when the renderer squeezes them with the
+         * picture. k is 1.0 in 4:3 and on 4:3-held screens. */
+        float k = ws_current_k();
+        if (!(k > 0.2f && k < 0.9999f)) k = 1.0f;
+        if (g_eax != 0 || MEM32(obj + 0x1C) - before != 0x80)
+            return;
+        if (!ws_letterbox_on()) {           /* the bars left out */
+            for (v = 1; v < 4; ++v) {
+                MEMF(before + v * 32u) = MEMF(before);
+                MEMF(before + v * 32u + 4u) = MEMF(before + 4u);
+            }
+            return;
+        }
+        for (v = 0; v < 4; ++v) {
+            uint32_t p = before + v * 32u;
+            float x0 = MEMF(p), y = MEMF(p + 4);
+            float x = 320.0f + (x0 - 320.0f) / k;
+            if (x0 <= 1.0f) x -= 1.0f; else if (x0 >= 639.0f) x += 1.0f;
+            if (y <= 1.0f) y -= 1.0f; else if (y >= 479.0f) y += 1.0f;
+            MEMF(p) = x;
+            MEMF(p + 4) = y;
+        }
+        return;
+    }
+    if (anchor != 1 && anchor != -1)
+        return;
+    if (g_eax != 0 || MEM32(obj + 0x1C) - before != 0x80)
+        return;
+    extra = ws_hud_on() ? ws_half_extra() : 0.0f;
+    for (v = 0; v < 4; ++v)
+        MEMF(before + v * 32u) += (float)anchor * extra;
+}
+
+void sub_0015A880(void)
+{
+    ws_sprite_queue();
+}
+
+/* The quad batch's other way in (vtable +0x18): n quads at once, converted
+ * to the batch's own layout. The trick name ("Back Slide") is drawn this
+ * way, so the HUD's move to the left edge, made only in sub_0015A880,
+ * missed it. Every vertex it wrote is moved as a single quad's would be. */
+void sub_0015A560(void)
+{
+    uint32_t obj = MEM32(g_esp + 4), before, after, v;
+    int anchor;
+    float dx;
+    if (ws_depth <= 0 || ws_depth > 32 || !ws_hud_on()) {
+        sub_0015A560_gen();
+        return;
+    }
+    anchor = ws_stack[ws_depth - 1].anchor;
+    if (anchor != 1 && anchor != -1) {
+        sub_0015A560_gen();
+        return;
+    }
+    before = MEM32(obj + 0x1C);
+    sub_0015A560_gen();
+    after = MEM32(obj + 0x1C);
+    if (g_eax != 0 || after <= before || ((after - before) & 31u) || after - before > 256u * 1024u)
+        return;
+    dx = (float)anchor * ws_half_extra();
+    for (v = before; v < after; v += 32u)
+        MEMF(v) += dx;
+}
+
 
 /* ---- a graffiti mesh's draw ---------------------------------------------------
  * sub_00042EE0 (ecx = the spot's mesh, spot +0x90) draws a sprayed spot: the
