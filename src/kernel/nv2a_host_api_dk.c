@@ -122,3 +122,48 @@ int nv2a_wide_scene(void)
 {
     return !nv2a_wide_stretch() && nv2a_widescreen() && g_wide_scene;
 }
+
+/* ---- widescreen squeeze mode (RECOMP_WS_MODE) ----------------------------
+ * The squeeze (WIDESCREEN-SQUEEZE-DESIGN.md §0/§7) is the alternative
+ * wide architecture, behind a mode switch so it can fly head-to-head
+ * against the shipped classification. RECOMP_WS_MODE=squeeze selects
+ * it; anything else (including absent) is classify, the shipped
+ * behaviour. Latched once, like the other wide knobs. The renderer
+ * (nv2a_dk.c) and the guest wrappers (port/recomp_manual.c) both read
+ * it; neither may getenv() per draw or per call.
+ *
+ * RECOMP_WS_HUD / RECOMP_WS_HOLD43 are the squeeze's feature gates in
+ * the explicit default-on form ("on unless the value is "0""), latched
+ * once -- NOT nv2a_perf_switch: they are user-visible widescreen
+ * gates, whose DK siblings (RECOMP_WIDE_HUD / RECOMP_WIDE_FILL /
+ * RECOMP_WIDE_FX_FULL) already use this form, and a global perf
+ * kill-switch must not silently un-place the HUD. */
+int nv2a_ws_squeeze_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("RECOMP_WS_MODE");
+        mode = (v && !strcmp(v, "squeeze")) ? 1 : 0;
+    }
+    return mode;
+}
+
+int nv2a_ws_hud_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_WS_HUD");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+int nv2a_ws_hold43_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_WS_HOLD43");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
