@@ -83,6 +83,37 @@ static int datashadow_on(void)
     return on;
 }
 
+/* Level-3 levers (LEVEL3-LEVERS-DESIGN.md §2.6): both default OFF, so with
+ * neither named behaviour is byte-identical to the walksplit branch. Read
+ * once, like the other switches -- but NOT through nv2a_perf_switch: that
+ * helper falls back to the JSRF_PERF_DEFAULTS default (on when the key is
+ * absent), which would switch these levers on by default. The explicit
+ * "1" test below is the default-off form, the same as RECOMP_PB_REST. */
+static int texplain_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_TEXPLAIN");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
+/* RECOMP_PB_BULKRUN=1: the per-word loop's bulk shadow path (§2.3) --
+ * increasing plain stretches via shadow_write_run, flat plain runs via
+ * shadow_run. Off by default, as above. */
+static int bulkrun_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PB_BULKRUN");
+        on = e && e[0] == '1';
+    }
+    return on;
+}
+
 void nv2a_pb_exec_report(void);
 
 /* Would writing this surface land on the title's own image?
@@ -2098,13 +2129,27 @@ static inline int pb_neonidx(void)
  * ones excluded where this is set (nv2a_pb_exec_method's default case). */
 static uint8_t s_plain[0x2000 / 4];
 
-/* Words the walk handed over, by how they were taken, for the [perf] line. */
-static struct { uint64_t words, consts, prog, idx, inl, plain; } s_ws;
+/* Words the walk handed over, by how they were taken, for the [perf] line.
+ * The bulk fields are the level-3 lever counters (§2.7): counted once per
+ * bulk call, not per word. */
+static struct {
+    uint64_t words, consts, prog, idx, inl, plain;
+    uint64_t bulk_inc_calls, bulk_inc_words, bulk_flat_calls, bulk_flat_words;
+} s_ws;
 
 void nv2a_pb_exec_words(uint64_t out[6])
 {
     out[0] = s_ws.words;  out[1] = s_ws.consts; out[2] = s_ws.prog;
     out[3] = s_ws.idx;    out[4] = s_ws.inl;    out[5] = s_ws.plain;
+}
+
+/* Bulk-path counters since boot, in order: increasing-run calls, increasing
+ * words, flat-run calls, flat words. Read by nv2a_walksplit_report for the
+ * [perf] method-split line; the report takes window deltas itself. */
+void nv2a_pb_exec_bulk(uint64_t out[4])
+{
+    out[0] = s_ws.bulk_inc_calls;  out[1] = s_ws.bulk_inc_words;
+    out[2] = s_ws.bulk_flat_calls; out[3] = s_ws.bulk_flat_words;
 }
 
 /* The words none of those fast paths took ("the rest" on the [perf] line),
@@ -2632,11 +2677,18 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         } else if (!imm_attr_write(method, param)) {
             /* Shadow-only, and it always will be: every test above is on the
              * method alone. Not the semaphore release or NOP (taken before
-             * the switch only with a semaphore registered / a parameter),
-             * and not the texture registers (record_tex_reg ran as well). */
+             * the switch only with a semaphore registered / a parameter).
+             * The texture registers (record_tex_reg ran as well) are
+             * excluded too -- unless RECOMP_PB_TEXPLAIN=1, which admits
+             * the 59 non-switch texture-stage ids into s_plain (§2.2):
+             * s_tex_reg has no renderer reader (only the [TEX] diagnostic
+             * dump), the renderer reads texture state from the shadow, and
+             * the s_gpu.tex.valid recompute is idempotent for these ids.
+             * The five switch-case ids never reach this learner. */
             if (method < 0x2000u && method != 0x1D70 && method != 0x0100
              && method != 0x01A4 && method != 0x1D6C
-             && !(method >= NV_TEX_FIRST && method <= NV_TEX_LAST) && pb_fast())
+             && (texplain_on()
+                 || !(method >= NV_TEX_FIRST && method <= NV_TEX_LAST)) && pb_fast())
                 s_plain[method / 4] = 1;
             note_unhandled(method, param);
         }
@@ -2771,6 +2823,7 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
     uint32_t i = 0;
     const int note_trim = note_trim_on();
     const int datashadow = datashadow_on();
+    const int bulkrun = bulkrun_on();
     uint32_t trim_noted = 0;
 
     s_ws.words += n;
@@ -2868,6 +2921,50 @@ void nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
             for (; i < n; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 if (m < 0x2000u && s_plain[m / 4]) {
+                    /* Bulk shadow path (RECOMP_PB_BULKRUN=1, §2.3). Only
+                     * when note_trim is on: with it off the per-word path
+                     * calls note_unhandled per word, and batching that
+                     * call away would lose the ranking. The scan proves
+                     * every word plain -- a gap ends the stretch and the
+                     * loop handles that word via exec_method -- and the
+                     * noninc branch selects the bulk function, so the two
+                     * run shapes cannot be confused. */
+                    if (bulkrun && note_trim) {
+                        if (noninc) {
+                            /* Flat run: every remaining word is this same
+                             * plain method; one shadow_run folds them all,
+                             * last value wins, exactly as word by word. */
+                            uint32_t rem = n - i;
+                            shadow_run(method, p + i, rem);
+                            s_ws.plain += rem;
+                            trim_noted += rem;
+                            s_ws.bulk_flat_calls++;
+                            s_ws.bulk_flat_words += rem;
+                            i = n;
+                            break;
+                        } else {
+                            uint32_t k;
+                            for (k = 1; i + k < n; k++) {
+                                uint32_t mk = method + (i + k) * 4;
+                                if (mk >= 0x2000u || !s_plain[mk / 4])
+                                    break;
+                            }
+                            if (k >= 2) {
+                                /* Increasing stretch: one shadow_write_run
+                                 * covers it, with the end state and dirty
+                                 * set exactly the per-word result. */
+                                shadow_write_run(method + i * 4, p + i, k);
+                                s_ws.plain += k;
+                                trim_noted += k;
+                                s_ws.bulk_inc_calls++;
+                                s_ws.bulk_inc_words += k;
+                                i += k - 1;
+                                continue;
+                            }
+                            /* Run length 1: no bulk to take; fall through
+                             * to the per-word path below. */
+                        }
+                    }
                     shadow_write(m, p[i]);
                     /* The noting, trimmed: a register count per run, folded
                      * into the total below. unhandled_total is only ever read

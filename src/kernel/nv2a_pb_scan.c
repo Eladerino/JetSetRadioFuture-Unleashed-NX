@@ -627,25 +627,53 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
      * fence folds into decode, runs into the phase buckets, index runs
      * into MS_PH_IDX (§5). The straddle count is the window's delta, in
      * words (not per frame): words the per-word loop handled after a VP
-     * upload in the same run. */
+     * upload in the same run. The bulk counts are the level-3 lever
+     * counters (LEVEL3-LEVERS-DESIGN.md §2.7): window deltas per frame,
+     * with the mean run length per shape; zero when RECOMP_PB_BULKRUN
+     * is off, which is how a null result is told from a lever that
+     * never ran. */
     if (g_ws_level == 3 && i > 0 && (unsigned long)i < n) {
         static uint64_t last_straddle;
+        static uint64_t last_bulk[4];
         uint64_t straddle = g_ws_vp_straddle - last_straddle;
+        uint64_t bulk[4], d_bulk[4];
+        double bulk_inc_calls, bulk_inc_words, bulk_inc_mean;
+        double bulk_flat_calls, bulk_flat_words, bulk_flat_mean;
+        extern void nv2a_pb_exec_bulk(uint64_t out[4]);
         last_straddle = g_ws_vp_straddle;
+        nv2a_pb_exec_bulk(bulk);
+        d_bulk[0] = bulk[0] - last_bulk[0];
+        d_bulk[1] = bulk[1] - last_bulk[1];
+        d_bulk[2] = bulk[2] - last_bulk[2];
+        d_bulk[3] = bulk[3] - last_bulk[3];
+        last_bulk[0] = bulk[0];
+        last_bulk[1] = bulk[1];
+        last_bulk[2] = bulk[2];
+        last_bulk[3] = bulk[3];
+        bulk_inc_calls = (double)d_bulk[0] / f;
+        bulk_inc_words = (double)d_bulk[1] / f;
+        bulk_inc_mean = d_bulk[0] ? (double)d_bulk[1] / (double)d_bulk[0] : 0.0;
+        bulk_flat_calls = (double)d_bulk[2] / f;
+        bulk_flat_words = (double)d_bulk[3] / f;
+        bulk_flat_mean = d_bulk[2] ? (double)d_bulk[3] / (double)d_bulk[2] : 0.0;
         i += snprintf(buf + i, n - (unsigned long)i,
                       "\n[perf] method split (RECOMP_WALKSPLIT=3): %.2f ms/frame in %.0f walks/frame ="
                       " decode %.2f, phases (index %.2f, vp %.2f, inline %.2f, loop %.2f),"
                       " draws (arrays %.2f, end %.2f, clear %.2f), single methods %.2f,"
                       " waits (sync %.2f), rest of walk %.2f; %.0f boundaries/frame at %.0f ns"
                       " (probe ~%.2f ms/frame); vp straddle %llu words"
-                      " (WS_FENCE/WS_RUN/WS_IDX read 0.00 by design at level 3)",
+                      " (WS_FENCE/WS_RUN/WS_IDX read 0.00 by design at level 3)"
+                      "; bulk inc %.1f calls/f, %.0f words/f (mean %.1f),"
+                      " flat %.1f calls/f, %.0f words/f (mean %.1f)",
                       (double)tot * k, (double)(walks - last_walks) / f,
                       d[WS_DECODE], d[MS_PH_IDX], d[MS_PH_VP], d[MS_PH_INL], d[MS_PH_LOOP],
                       d[MS_M_DRAW], d[MS_M_END], d[MS_M_CLEAR], d[WS_METHOD],
                       d[WS_WAIT_SYNC], d[WS_WALK],
                       (double)(bounds - last_bounds) / f, s_ws_bound_ns,
                       (double)(bounds - last_bounds) / f * s_ws_bound_ns / 1e6,
-                      (unsigned long long)straddle);
+                      (unsigned long long)straddle,
+                      bulk_inc_calls, bulk_inc_words, bulk_inc_mean,
+                      bulk_flat_calls, bulk_flat_words, bulk_flat_mean);
     }
     last_bounds = bounds;
     last_walks = walks;
