@@ -2293,6 +2293,7 @@ extern int nv2a_wide_scene(void);
 extern void nv2a_set_wide_scene(int on);
 extern void sub_00153A90(void);
 extern void sub_00153EC0(void);
+static void ws_widen_culling(uint32_t cam);
 static void wide_reapply_step(void)
 {
     uint8_t *m = (uint8_t *)g_xbox_mem_offset;
@@ -2320,6 +2321,7 @@ static void wide_reapply_step(void)
     g_esp -= 4; *(uint32_t *)(m + g_esp) = 0;
     g_ecx = s_cam_dev;
     sub_00153EC0();
+    ws_widen_culling(s_cam_dev);   /* squeeze mode: re-widen after the scene flip */
     g_eax = sv_eax; g_ecx = sv_ecx; g_edx = sv_edx;
     fprintf(stderr, "[WIDE] t=%.1f camera re-set for %s\n", pad_now(),
             nv2a_wide_scene() ? "16:9" : "4:3");
@@ -5385,6 +5387,9 @@ void sub_0003FEC0(void)
  * their shape. JSRF_WIDE_LOG=1 logs the projections the title sets. */
 extern int nv2a_widescreen(void);
 extern float nv2a_wide_squeeze(void);
+extern float nv2a_wide_aspect(void);
+extern int nv2a_wide_stretch(void);
+extern int nv2a_ws_squeeze_mode(void);
 static int wide_log(void)
 {
     static int on = -1;
@@ -5398,6 +5403,15 @@ static int wide_proj(void)
     static int on = -1;
     if (on < 0) on = getenv("JSRF_WIDE_NOPROJ") ? 0 : 1;
     return on && nv2a_wide_scene();
+}
+/* Squeeze mode splits this gate (F7): the projection / SetTransform hooks
+ * below run only in classification mode, and the culling widening runs
+ * only in squeeze mode (ws_widen_culling), so a frame never runs both
+ * squeezes. wide_proj() itself is unchanged: the camera-wall test still
+ * widens the view in squeeze mode, where the frustum is widened. */
+static int wide_proj_classify(void)
+{
+    return wide_proj() && !nv2a_ws_squeeze_mode();
 }
 
 extern void sub_00153EC0_gen(void);
@@ -5414,7 +5428,7 @@ void sub_00153EC0(void)
     }
     s_cam_dev = g_ecx;
     s_wide_applied = nv2a_wide_scene();
-    float want = wide_proj() ? nv2a_wide_squeeze() : 1.0f;
+    float want = wide_proj_classify() ? nv2a_wide_squeeze() : 1.0f;
     /* Only over what was there: the title's 1.0, or what this last put. */
     static float put = 0.75f;
     if ((*m00 == 1.0f || *m00 == put) && *m00 != want) {
@@ -5431,7 +5445,7 @@ extern void sub_00153A90_gen(void);
 void sub_00153A90(void)
 {
     sub_00153A90_gen();
-    if (wide_proj()) {
+    if (wide_proj_classify()) {
         float *f = (float *)((uint8_t *)g_xbox_mem_offset + 0x264E78u);
         /* f[2] = sec at 0x264E80, f[3] = -tan, f[4] = sec, f[5] = +tan */
         float t = f[5] * (1.0f / nv2a_wide_squeeze());   /* x 4/3 at 16:9 */
@@ -5455,7 +5469,7 @@ void sub_00154420(void)
     uint32_t mat = *(uint32_t *)(m + g_esp + 12);
     float *mf = NULL, keep[4];
     int i;
-    if (state == 1 && wide_proj()) {
+    if (state == 1 && wide_proj_classify()) {
         if (mat == 0xFFFFFFFFu && self >= 0x10000u && self + 0x68u < (64u << 20)) {
             uint32_t top = *(uint32_t *)(m + self + 0x64);
             if (top >= 0x10000u && top + 4u < (64u << 20))
@@ -5483,6 +5497,58 @@ void sub_00154420(void)
     sub_00154420_gen();
     if (mf)
         for (i = 0; i < 4; i++) mf[i * 4] = keep[i];
+}
+
+/* ---- squeeze-mode culling ---------------------------------------------------
+ * In squeeze mode the projection hooks above are pass-throughs (F7: a frame
+ * must never run both squeezes), so the culling frustum is widened here
+ * instead. The shape factor is fixed by the screen's shape, (4/3)/aspect,
+ * not the sliding per-draw k: the camera is often set up once, on a loading
+ * screen held at 4:3, so this deliberately does not wait for the live wide
+ * scene. The widening itself is the classification-mode wrapper's, applied
+ * after a fresh rebuild: sub_00153A90 reads the camera (cam+0x48/+0x54) and
+ * 0x264ED8/0x264EDC and writes only the plane block 0x264E78..0x264E98 and
+ * 0x22E6AC/0x22E6B0, so no input needs saving -- the four side-plane
+ * outputs are widened in place and the rebuild is idempotent. */
+static void ws_widen_culling(uint32_t cam)
+{
+    uint8_t *m = (uint8_t *)g_xbox_mem_offset;
+    uint32_t sv_eax, sv_ecx, sv_edx;
+    float *f, tan0, t, sec;
+    static int said;
+    if (!nv2a_ws_squeeze_mode() || !nv2a_widescreen() || nv2a_wide_stretch()
+     || getenv("JSRF_WIDE_NOPROJ"))
+        return;
+    if (cam < 0x10000u || cam + 0x60u >= (64u << 20)
+     || *(uint32_t *)(m + cam) != 0x001E0F00u)
+        return;
+    /* Rebuild the planes for this camera (thiscall, g_ecx = cam, pushed 0
+     * return slot, as wide_reapply_step does), then widen the side planes
+     * in place. */
+    sv_eax = g_eax; sv_ecx = g_ecx; sv_edx = g_edx;
+    g_esp -= 4; *(uint32_t *)(m + g_esp) = 0;
+    g_ecx = cam;
+    sub_00153A90();
+    g_eax = sv_eax; g_ecx = sv_ecx; g_edx = sv_edx;
+    f = (float *)(m + 0x264E78u);
+    /* f[2] = sec at 0x264E80, f[3] = -tan, f[4] = sec, f[5] = +tan */
+    tan0 = f[5];
+    t = tan0 * (nv2a_wide_aspect() / (4.0f / 3.0f));   /* x 4/3 at 16:9 */
+    sec = sqrtf(1.0f + t * t);
+    f[2] = sec; f[3] = -t; f[4] = sec; f[5] = t;
+    if (said < 4) {
+        said++;
+        fprintf(stderr, "[WS] culling for %08X: side slope %.4f (camera tan %.4f)\n",
+                cam, t, tan0);
+    }
+}
+
+extern void sub_00153FE0_gen(void);
+void sub_00153FE0(void)
+{
+    uint32_t cam = g_ecx;   /* thiscall: the camera device */
+    sub_00153FE0_gen();
+    ws_widen_culling(cam);
 }
 
 
