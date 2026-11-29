@@ -428,6 +428,9 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags,
 /* ======================================================================== */
 
 #include <SDL.h>
+#if defined(XBOXRECOMP_DK_MENU)
+#include "../nv2a_dk/nv2a_dk_menu.h"
+#endif
 
 static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
@@ -570,6 +573,35 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
 #if defined(__SWITCH__) && defined(XBOXRECOMP_MENU)
     if (dwPort == 0) menu_button_tick(g_pads[0]);
+#endif
+#if defined(__SWITCH__) && defined(XBOXRECOMP_DK_MENU)
+    if (xbox_MenuIsOpen() > 0) {
+        SDL_GameController *c = g_pads[dwPort];
+        uint32_t keys = 0;
+        if (c && SDL_GameControllerGetAttached(c)) {
+            SDL_GameControllerUpdate();
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_UP))
+                keys |= DK_MENU_UP;
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_DOWN))
+                keys |= DK_MENU_DOWN;
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_LEFT))
+                keys |= DK_MENU_LEFT;
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))
+                keys |= DK_MENU_RIGHT;
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_B))
+                keys |= DK_MENU_SELECT;   /* right face button, printed A */
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_A))
+                keys |= DK_MENU_CANCEL;   /* bottom face button, printed B */
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))
+                keys |= DK_MENU_TAB_LEFT;
+            if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER))
+                keys |= DK_MENU_TAB_RIGHT;
+        }
+        nv2a_dk_menu_input(keys);
+        g_controller_connected[dwPort] = TRUE;
+        pState->dwPacketNumber = ++g_packet[dwPort];
+        return ERROR_SUCCESS;
+    }
 #endif
 #if defined(XBOXRECOMP_MENU)
     /* While the menu is up, the game gets a connected, silent pad: the

@@ -604,6 +604,13 @@ int xbox_Nv2aFrameCounter(uint32_t device_ptr_va, uint32_t counter_off)
     return 0;
 }
 
+void xbox_Nv2aFrameCounterFlip(void)
+{
+    /* Frame counters are advanced by frame_counters_tick() on the
+     * acknowledgement thread; a flip callback is only an ordering marker for
+     * renderers with a device queue. */
+}
+
 static void frame_counters_tick(void)
 {
     DWORD now = GetTickCount();

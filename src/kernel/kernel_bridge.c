@@ -2516,6 +2516,28 @@ void xbox_nv2a_software_method(uint32_t subch, uint32_t param)
     __atomic_store_n(&g_swm_head, h + 1, __ATOMIC_RELEASE);
 }
 
+/* Deko3D's pushbuffer executor must not pass a NOP trap until the title has
+ * handled it: that trap is the guest's WAIT_FOR_IDLE / make-space boundary.
+ * Keep the normal GL path asynchronous, and let the native executor wait for
+ * the queue ticket it just submitted. The pushbuffer executor is the sole
+ * producer, so an unchanged head means this method was filtered or dropped. */
+int xbox_nv2a_software_method_sync(uint32_t subch, uint32_t param)
+{
+    uint32_t before = __atomic_load_n(&g_swm_head, __ATOMIC_ACQUIRE);
+    uint32_t target, tail;
+
+    xbox_nv2a_software_method(subch, param);
+    target = __atomic_load_n(&g_swm_head, __ATOMIC_ACQUIRE);
+    if (target == before)
+        return 0;
+    do {
+        tail = __atomic_load_n(&g_swm_tail, __ATOMIC_ACQUIRE);
+        if ((int32_t)(tail - target) >= 0)
+            return 1;
+        Sleep(1);
+    } while (1);
+}
+
 void xbox_nv2a_software_method_done(void)
 {
     if (!g_swm_in_flight) return;

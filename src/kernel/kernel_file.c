@@ -44,6 +44,63 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     return ObjectAttributes->ObjectName->Buffer;
 }
 
+static volatile int s_music_mix_override;
+
+int xbox_music_mix_override(void)
+{
+    return __atomic_load_n(&s_music_mix_override, __ATOMIC_ACQUIRE);
+}
+
+void xbox_music_mix_select(int set)
+{
+    if (set < 0 || set > 18) return;
+    __atomic_store_n(&s_music_mix_override, set, __ATOMIC_RELEASE);
+    fprintf(stderr, "[MUSIC] DJ mix override: %s\n",
+            set ? "selected for the next stream" : "game default");
+}
+
+#if defined(__SWITCH__)
+/* DJ mixes are whole streams. Redirect only an exact leaf-name match, keep
+ * its directory, and leave the default area selection untouched at set 0. */
+static int switch_music_override_path(const char *path, char out[MAX_PATH])
+{
+    const char *leaf, *p;
+    size_t prefix, len;
+    int selected = xbox_music_mix_override();
+    char folded[14];
+    int i;
+    if (!path || selected < 1 || selected > 18)
+        return 0;
+    leaf = strrchr(path, '/');
+    {
+        const char *back = strrchr(path, '\\');
+        if (!leaf || (back && back > leaf)) leaf = back;
+    }
+    leaf = leaf ? leaf + 1 : path;
+    len = strlen(leaf);
+    if (len != 13 || strlen(path) - len + len + 1 > MAX_PATH)
+        return 0;
+    for (i = 0; i < 13; i++) {
+        unsigned char c = (unsigned char)leaf[i];
+        folded[i] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    }
+    folded[13] = '\0';
+    if (strncmp(folded, "s_set_", 6) != 0
+     || folded[6] < '0' || folded[6] > '9'
+     || folded[7] < '0' || folded[7] > '9'
+     || (folded[8] != 'a' && folded[8] != 'b')
+     || strcmp(folded + 9, ".adx") != 0)
+        return 0;
+    prefix = (size_t)(leaf - path);
+    memcpy(out, path, prefix);
+    p = out + prefix;
+    snprintf((char *)p, MAX_PATH - prefix, "s_set_%02d%c.adx",
+             (selected + 1) / 2, (selected & 1) ? 'a' : 'b');
+    fprintf(stderr, "[MUSIC] next stream %s -> %s\n", leaf, p);
+    return 1;
+}
+#endif
+
 /* A partition device reads to the end of its partition (platform-independent).
  * The image behind it holds only what has been written (kernel_path.c), and
  * the rest reads as zero, as a blank disk does -- the zeros are already in the
@@ -888,6 +945,11 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         return STATUS_INVALID_PARAMETER;
 
     const char* xbox_path = get_xbox_path(ObjectAttributes);
+#if defined(__SWITCH__)
+    char music_path[MAX_PATH];
+    if (switch_music_override_path(xbox_path, music_path))
+        xbox_path = music_path;
+#endif
     extern int g_xbox_translate_want_dir;
     g_xbox_translate_want_dir = (CreateOptions & XBOX_FILE_DIRECTORY_FILE) ? 1 : 0;
     BOOL tr = xbox_path && xbox_translate_path(xbox_path, host_path, MAX_PATH);

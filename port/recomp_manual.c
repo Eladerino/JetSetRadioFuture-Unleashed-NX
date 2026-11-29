@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <math.h>
+#include <string.h>
 static double jsrf_now(void);   /* defined further down */
 
 #if defined(_WIN32)
@@ -1538,18 +1539,95 @@ static void auto_load(void)
 }
 /* JSRF_TELEPORT="t:x,y,z" -- once, at time t, put the player at (x, y, z).
  * Test-only shortcut to a spot the autopilot cannot path to. */
+static volatile int s_menu_infinite_cans;
+static volatile uint32_t s_menu_teleport_pending;
+static volatile uint32_t s_menu_teleport_xyz[3];
+static volatile uint32_t s_menu_player_xyz[3];
+static volatile int s_menu_player_seen;
+static volatile uint32_t s_menu_map_request;
+static volatile int s_menu_map_available;
+
+int recomp_map_jump_available(void)
+{
+    return __atomic_load_n(&s_menu_map_available, __ATOMIC_ACQUIRE);
+}
+
+void recomp_map_jump_request(uint32_t mission)
+{
+    if (mission) __atomic_store_n(&s_menu_map_request, mission, __ATOMIC_RELEASE);
+}
+
+int recomp_cheat_infinite_cans_state(void)
+{
+    return __atomic_load_n(&s_menu_infinite_cans, __ATOMIC_ACQUIRE);
+}
+
+void recomp_cheat_infinite_cans_toggle(void)
+{
+    int on = !recomp_cheat_infinite_cans_state();
+    __atomic_store_n(&s_menu_infinite_cans, on, __ATOMIC_RELEASE);
+    fprintf(stderr, "[CHEAT] infinite spray cans %s\n", on ? "on" : "off");
+}
+
+int recomp_cheat_teleport_ready(void)
+{
+    return __atomic_load_n(&s_menu_player_seen, __ATOMIC_ACQUIRE);
+}
+
+int recomp_cheat_teleport_position(float xyz[3])
+{
+    int i;
+    if (!xyz || !recomp_cheat_teleport_ready()) return 0;
+    for (i = 0; i < 3; i++) {
+        uint32_t bits = __atomic_load_n(&s_menu_player_xyz[i], __ATOMIC_ACQUIRE);
+        memcpy(&xyz[i], &bits, sizeof bits);
+    }
+    return 1;
+}
+
+void recomp_cheat_teleport_request(float x, float y, float z)
+{
+    const float xyz[3] = { x, y, z };
+    int i;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return;
+    for (i = 0; i < 3; i++) {
+        uint32_t bits;
+        memcpy(&bits, &xyz[i], sizeof bits);
+        __atomic_store_n(&s_menu_teleport_xyz[i], bits, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&s_menu_teleport_pending, 1, __ATOMIC_RELEASE);
+}
+
 static void teleport_step(float *chw)
 {
     static int state = -1; static double t; static float x, y, z;
+    int i;
     if (state < 0) {
         const char *s = getenv("JSRF_TELEPORT");
         state = (s && sscanf(s, "%lf:%f,%f,%f", &t, &x, &y, &z) == 4) ? 1 : 0;
     }
-    if (state != 1 || pad_now() < t) return;
-    state = 2;
-    fprintf(stderr, "[TELEPORT] t=%.1f (%.1f %.1f %.1f) -> (%.1f %.1f %.1f)\n", pad_now(),
-            chw[0xCA4 / 4], chw[0xCA8 / 4], chw[0xCAC / 4], x, y, z);
-    chw[0xCA4 / 4] = x; chw[0xCA8 / 4] = y; chw[0xCAC / 4] = z;
+    if (state == 1 && pad_now() >= t) {
+        state = 2;
+        fprintf(stderr, "[TELEPORT] t=%.1f (%.1f %.1f %.1f) -> (%.1f %.1f %.1f)\n", pad_now(),
+                chw[0xCA4 / 4], chw[0xCA8 / 4], chw[0xCAC / 4], x, y, z);
+        chw[0xCA4 / 4] = x; chw[0xCA8 / 4] = y; chw[0xCAC / 4] = z;
+    }
+    if (__atomic_exchange_n(&s_menu_teleport_pending, 0, __ATOMIC_ACQ_REL)) {
+        float xyz[3];
+        for (i = 0; i < 3; i++) {
+            uint32_t bits = __atomic_load_n(&s_menu_teleport_xyz[i], __ATOMIC_RELAXED);
+            memcpy(&xyz[i], &bits, sizeof bits);
+        }
+        fprintf(stderr, "[TELEPORT] menu request (%.1f %.1f %.1f) -> (%.1f %.1f %.1f)\n",
+                chw[0xCA4 / 4], chw[0xCA8 / 4], chw[0xCAC / 4], xyz[0], xyz[1], xyz[2]);
+        chw[0xCA4 / 4] = xyz[0]; chw[0xCA8 / 4] = xyz[1]; chw[0xCAC / 4] = xyz[2];
+    }
+    for (i = 0; i < 3; i++) {
+        uint32_t bits;
+        memcpy(&bits, &chw[0xCA4 / 4 + i], sizeof bits);
+        __atomic_store_n(&s_menu_player_xyz[i], bits, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&s_menu_player_seen, 1, __ATOMIC_RELEASE);
 }
 /* JSRF_CANS="t:n" -- once, at time t, give the player n spray cans
  * (char +0xFA0; sub_0007FC90 checks it against the boost cost, sub_0007FC60
@@ -1585,6 +1663,8 @@ static void test_hooks_step(uint8_t *ch)
         fprintf(stderr, "[CANS] t=%.1f cans %d -> %d\n", pad_now(), (int)cw[0xFA0 / 4], cans_n);
         cw[0xFA0 / 4] = (uint32_t)cans_n;
     }
+    if (recomp_cheat_infinite_cans_state() && cw[0xFA0 / 4] < 10u)
+        cw[0xFA0 / 4] = 10u;
     timer = cw[0xE60 / 4];
     if (timer) s_boost_frames++;
     if (timer != last_timer && (timer == 0 || last_timer == 0)) {
@@ -1614,6 +1694,20 @@ static void test_hooks_step(uint8_t *ch)
  * pairs, comma-separated, share the time: "0x10001:0x200FA,0x10064:0x200FA@45"
  * sends New Game's tutorial and Load Game's garage alike to 99th Street. */
 static uint32_t s_mission_mgr;   /* the object whose vtable requests missions */
+static volatile int s_menu_mission_redirect;
+
+int recomp_mission_redirect_state(void)
+{
+    return __atomic_load_n(&s_menu_mission_redirect, __ATOMIC_ACQUIRE);
+}
+
+void recomp_mission_redirect_toggle(void)
+{
+    int on = !recomp_mission_redirect_state();
+    __atomic_store_n(&s_menu_mission_redirect, on, __ATOMIC_RELEASE);
+    fprintf(stderr, "[MISSION] menu redirect %s\n", on ? "on" : "off");
+}
+
 static void mission_hook(const char *what)
 {
     static int init; static uint32_t from[4], to[4]; static double after; static int npairs;
@@ -1660,6 +1754,12 @@ static void mission_hook(const char *what)
             *arg = to[i];
             break;
         }
+    if (recomp_mission_redirect_state() && (id == 0x00010001u || id == 0x00010064u)) {
+        /* Exact 99th Street free-skate id from the upstream selector. */
+        const uint32_t target = 0x0009009Bu;
+        fprintf(stderr, "[MISSION] menu redirect: %08X -> %08X (99th Street)\n", id, target);
+        *arg = target;
+    }
 }
 /* ---- sub_00046FD0: fill in one storage device's record for the save menu
  * (slot 8 is the hard disk: +0 present, +4 ?, +8 room for a save, +0xC the
@@ -2015,6 +2115,8 @@ extern void sub_00051FC0_gen(void);
 void sub_00051FC0(void)
 {
     static int init = -1, log_on; static double t; static uint32_t id, last_state = 0xFFFFFFFFu;
+    static uint32_t map_want, map_flow, map_state = 0xFFFFFFFFu;
+    static double map_state_at;
     uint8_t *m = (uint8_t *)g_xbox_mem_offset;
     uint32_t flow = g_ecx;
     if (init < 0) {
@@ -2023,6 +2125,28 @@ void sub_00051FC0(void)
         log_on = (init || getenv("JSRF_FLOW_LOG")) ? 1 : 0;
     }
     if (flow >= 0x10000u && flow + 0x1100u < (64u << 20)) {
+        uint32_t flow_state = *(uint32_t *)(m + flow + 0x5Cu);
+        uint32_t flow_mission = *(uint32_t *)(m + flow + 0x58u);
+        uint32_t picked = __atomic_exchange_n(&s_menu_map_request, 0, __ATOMIC_ACQ_REL);
+        double now = pad_now();
+        __atomic_store_n(&s_menu_map_available, 1, __ATOMIC_RELEASE);
+        if (picked) map_want = picked;
+        if (flow != map_flow || flow_state != map_state) {
+            map_flow = flow;
+            map_state = flow_state;
+            map_state_at = now;
+        }
+        /* Match upstream's safe handoff: wait a second after entering an
+         * in-play/post-title state, then let state 93 load the chosen map. */
+        if (map_want && (flow_state == 15u || flow_state == 31u)
+         && flow_mission != 0x5Au && now - map_state_at >= 1.0) {
+            fprintf(stderr, "[MAP] t=%.1f flow %08X: free skate %08X -> %08X via state 93\n",
+                    now, flow, flow_mission, map_want);
+            *(uint32_t *)(m + flow + 0x4Cu) = map_want >> 16;
+            *(uint32_t *)(m + flow + 0x54u) = map_want & 0xFFFFu;
+            *(uint32_t *)(m + flow + 0x5Cu) = 93u;
+            map_want = 0;
+        }
         /* JSRF_GMVAR_SET="t:idx=val[,idx=val...]" (test only): write game
          * manager variables (+0x7868 + 4*idx) once, at t seconds. */
         { static int gs = -1; static double gt; static char spec[256];
