@@ -755,6 +755,7 @@ BOOL ReleaseMutex(HANDLE h)
 
 #if defined(__SWITCH__)
 void sw_thread_spread(const char *what, unsigned id);   /* port/switch */
+int sw_thread_guest_one_core(const char *what, unsigned id);   /* port/switch */
 #endif
 
 #if defined(JSRF_GUEST_REGS_IN_CPU)
@@ -776,7 +777,13 @@ static void *thread_trampoline(void *arg)
     t_self_obj = o;
     t_tid      = o->tid;
 #if defined(__SWITCH__)
-    sw_thread_spread("tid", (unsigned)o->tid);
+    /* Guest-one-core experiment (RECOMP_GUEST_ONE_CORE=1): every guest
+     * thread on core 0 only, the Xbox's one CPU. Off by default, and
+     * when it is off -- or core 0 is not available -- this falls back
+     * to the spread placement below. Host threads never come through
+     * here, so their placement is untouched. */
+    if (!sw_thread_guest_one_core("tid", (unsigned)o->tid))
+        sw_thread_spread("tid", (unsigned)o->tid);
 #endif
 
     /* CREATE_SUSPENDED gate */

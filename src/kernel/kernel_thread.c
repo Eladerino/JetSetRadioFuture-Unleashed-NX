@@ -14,6 +14,12 @@
 #include "kernel.h"
 #include "xbox_memory_layout.h"   /* XBOX_WORKER_STACK_* + worker-stack decls */
 
+#if !defined(_WIN32)
+#include <stdlib.h>   /* getenv, atoi: the guest-one-core toggle below */
+#include <time.h>     /* clock_gettime: the yield-valve window */
+#include <unistd.h>   /* usleep: the yield-valve sleep */
+#endif
+
 /* ============================================================================
  * Thread Start Wrapper
  *
@@ -362,10 +368,62 @@ NTSTATUS __stdcall xbox_KeAlertThread(PVOID Thread, KPROCESSOR_MODE AlertMode)
  *
  * Yields the current thread's remaining time slice.
  * Maps directly to SwitchToThread.
+ *
+ * With RECOMP_GUEST_ONE_CORE=1 (guest-one-core experiment, Shadow-nx
+ * threading, re-implemented -- see sw_thread_guest_one_core in
+ * port/switch/jsrf_switch.c), a boosted spinner could hold every lower
+ * thread off the one core forever, so the yield gets a valve: every
+ * 64th consecutive yield inside a 2 ms window becomes a real 100 us
+ * sleep instead of a bare yield. The counter is per thread and resets
+ * when the window lapses, so ordinary yields -- a few hundred a second
+ * across the whole title, per the desk check -- never trip it; only a
+ * tight yield-spin burst does. The first few trips are logged with the
+ * thread id. The sleep is usleep, the same call the spin-yield path
+ * already uses on Switch (kernel_bridge.c, recomp_guest_spin_yield).
+ * Priorities are not touched here: the title's priorities keep being
+ * recorded as today, never newly applied.
  * ============================================================================ */
+
+/* Default off; set via options.txt (RECOMP_GUEST_ONE_CORE=1, or the
+ * guest_one_core=1 friendly name). Read once and cached, the same
+ * shape as the RECOMP_THREAD_PRIORITIES toggle above. */
+static int guest_one_core_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("RECOMP_GUEST_ONE_CORE"); v = e && atoi(e) ? 1 : 0; }
+    return v;
+}
 
 NTSTATUS __stdcall xbox_NtYieldExecution(void)
 {
+    if (guest_one_core_on()) {
+#if !defined(_WIN32)
+        /* Per-thread burst state. RECOMP_TLS is __thread (see
+         * xbox_memory_layout.h); the guest lock's own per-thread
+         * state uses the same form. */
+        static RECOMP_TLS unsigned t_yield_consec;
+        static RECOMP_TLS struct timespec t_yield_window;
+        static RECOMP_TLS int t_yield_window_set;
+        struct timespec now;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!t_yield_window_set ||
+            (now.tv_sec - t_yield_window.tv_sec) * 1000 +
+            (now.tv_nsec - t_yield_window.tv_nsec) / 1000000 > 2) {
+            t_yield_consec = 0;
+            t_yield_window = now;
+            t_yield_window_set = 1;
+        }
+        if (++t_yield_consec % 64 == 0) {
+            static volatile int s_yield_valve_logged;
+            if (__atomic_fetch_add(&s_yield_valve_logged, 1, __ATOMIC_RELAXED) < 8)
+                xbox_log(XBOX_LOG_INFO, XBOX_LOG_THREAD,
+                    "NtYieldExecution valve: thread %u slept 100 us after %u yields in 2 ms",
+                    GetCurrentThreadId(), t_yield_consec);
+            usleep(100);
+        }
+#endif
+    }
     SwitchToThread();
     return STATUS_SUCCESS;
 }

@@ -582,6 +582,7 @@ static const struct { const char *name, *var; int presence; } k_opts[] = {
     { "clock_mem",    "JSRF_CLOCK_MEM",      0 },
     { "dkserver",     "JSRF_DKSERVER",       0 },
     { "fast_gpu",     "RECOMP_NV2A_FLUSH_ACK", 0 },
+    { "guest_one_core", "RECOMP_GUEST_ONE_CORE", 0 },
     { "nintendo_layout", "RECOMP_NINTENDO_LAYOUT", 0 },
 #if defined(JSRF_DEKO3D)
     { "show_fps",     "RECOMP_DK_FPS",       0 },
@@ -819,6 +820,19 @@ static u32 app_core_mask(void)
 static struct { Handle h; unsigned id; char what[8]; } s_threads[MAX_PROF_THREADS];
 static volatile int s_nthreads;
 
+/* Name this thread in the profiler's table, whichever placement put it
+ * where it is. Spread, pin and one-core placement all register here, so
+ * a thread placed by any of them is still sampled and named. */
+static void prof_note_thread(const char *what, unsigned id)
+{
+    int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
+    if (k < MAX_PROF_THREADS) {
+        s_threads[k].id = id;
+        snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
+        __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
+    }
+}
+
 void sw_thread_spread(const char *what, unsigned id);
 void sw_thread_spread(const char *what, unsigned id)
 {
@@ -829,14 +843,7 @@ void sw_thread_spread(const char *what, unsigned id)
     for (c = 0; c < 3; c++) if (mask & (1u << c)) cores[n++] = c;
     /* core 0 last: the main thread and the system's work live there */
     ideal = cores[(__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) + 1) % n];
-    {
-        int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
-        if (k < MAX_PROF_THREADS) {
-            s_threads[k].id = id;
-            snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
-            __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
-        }
-    }
+    prof_note_thread(what, id);
     rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal, mask);
     fprintf(stderr, "[SWITCH] thread %s %u: cores 0x%X, prefers %d%s\n",
             what, id, mask, ideal, R_SUCCEEDED(rc) ? "" : " (refused)");
@@ -865,17 +872,50 @@ void sw_thread_pin(const char *what, unsigned id, int core)
     Result rc;
     if (e && *e >= '0' && *e <= '2') core = *e - '0';
     if (core < 0 || core > 2 || !(mask & (1u << core))) { sw_thread_spread(what, id); return; }
-    {
-        int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
-        if (k < MAX_PROF_THREADS) {
-            s_threads[k].id = id;
-            snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
-            __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
-        }
-    }
+    prof_note_thread(what, id);
     rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     fprintf(stderr, "[SWITCH] thread %s %u: core %d only%s\n",
             what, id, core, R_SUCCEEDED(rc) ? "" : " (refused)");
+}
+
+/* ---- guest-one-core (Shadow-nx threading, re-implemented) ------------
+ *
+ * Shadow-nx pins every thread that runs guest code to core 0, because
+ * its title hands data between threads with plain stores and loads and
+ * relies on the Xbox's single CPU for ordering; the title's own
+ * priorities are kept, not flattened. This is a fresh implementation
+ * of that mechanism, written from the description in the verify
+ * report; no Shadow code was copied (Shadow is GPL-3.0, JSRF is MIT).
+ *
+ * JSRF does the opposite today: thread_trampoline() spreads every
+ * guest thread round-robin over cores 0-2, and the single-CPU
+ * assumption is carried by the guest lock instead. This is an
+ * experiment, default off: RECOMP_GUEST_ONE_CORE=1 (or
+ * guest_one_core=1 in options.txt) places each guest thread on core 0
+ * only. It touches guest threads only -- sw_thread_spread itself is
+ * unchanged, so host threads (queue renderer, ack, GL device) keep
+ * their placement. Priorities are NOT applied here: the title's
+ * priorities keep being recorded as today, never newly applied to
+ * Horizon priorities; that is a second, separate experiment.
+ *
+ * Returns 1 when it placed the thread (toggle on), 0 when it did not
+ * (toggle off, or core 0 not in the process mask): the caller then
+ * falls back to sw_thread_spread. */
+int sw_thread_guest_one_core(const char *what, unsigned id);
+int sw_thread_guest_one_core(const char *what, unsigned id)
+{
+    static int on = -1;
+    u32 mask;
+    Result rc;
+    if (on < 0) { const char *e = getenv("RECOMP_GUEST_ONE_CORE"); on = e && atoi(e) ? 1 : 0; }
+    if (!on) return 0;
+    mask = app_core_mask();
+    if (!(mask & 1u)) return 0;
+    prof_note_thread(what, id);
+    rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 1u);
+    fprintf(stderr, "[SWITCH] thread %s %u: core 0 only (guest_one_core)%s\n",
+            what, id, R_SUCCEEDED(rc) ? "" : " (refused)");
+    return 1;
 }
 
 /* Every two seconds, how busy each core was, and now and then the clocks
