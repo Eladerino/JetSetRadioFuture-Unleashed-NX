@@ -55,6 +55,9 @@ void w32_thread_counters(unsigned long *started, unsigned long *reaped,
                          unsigned long *pending, unsigned long *dropped,
                          unsigned long *failed);
 void w32_reap_done_now(void);
+/* Guest caller of this thread's current kernel call (defined beside
+ * KThreadState, below); the signal stamp reads it through this. */
+static uint32_t gcs_caller(void);
 static void kernel_freeze_watch(void); /* see the bottom of this file */
 
 #ifndef MAXIMUM_WAIT_OBJECTS
@@ -1645,6 +1648,60 @@ static int disp_is_handle(uint32_t token)
     return (token & 0xFF000000u) == BRIDGE_HANDLE_TAG
         || token == 0xFFFFFFFEu || token == 0xFFFFFFFFu;
 }
+
+/* Per-object signal history (Shadow-nx steal item 8, wait-monitor gap).
+ *
+ * Mechanism re-implemented from the description in the Shadow-nx steal
+ * notes; no Shadow code copied, JSRF is MIT. JSRF's wait monitor already
+ * dumps what each thread waits on, but a wait that is never satisfied
+ * reads the same as one whose signaller fired at the wrong object: the
+ * dump never recorded who last signalled an object, when, or how often.
+ * So every dispatcher signal stamps a small fixed table beside g_gcs:
+ * per object VA, a count and the last four signals (time, signalling
+ * thread, that thread's guest caller at signal time). No allocation on
+ * the signal path; 32 objects, round-robin victim when full. The stamp
+ * runs under g_disp_lock, which every signal site already holds -- the
+ * helper's _locked name says so. The [THREADS] report prints the history
+ * for a stuck wait's object. */
+#define DISP_SIG_SLOTS 32
+#define DISP_SIG_HIST 4
+typedef struct {
+    uint32_t obj;
+    unsigned long count;
+    int next;   /* ring index into last[] */
+    struct {
+        long long ms;              /* GetTickCount64 at signal time */
+        unsigned long long tid;    /* signalling thread */
+        uint32_t caller;           /* its guest caller at signal time */
+    } last[DISP_SIG_HIST];
+} DispSigHist;
+static DispSigHist g_disp_sig[DISP_SIG_SLOTS];
+static int g_disp_sig_victim;
+
+static void disp_note_signal_locked(uint32_t va)
+{
+    DispSigHist *h = NULL;
+    int i;
+    for (i = 0; i < DISP_SIG_SLOTS; i++)
+        if (g_disp_sig[i].obj == va) { h = &g_disp_sig[i]; break; }
+    if (!h) {
+        for (i = 0; i < DISP_SIG_SLOTS; i++)
+            if (!g_disp_sig[i].obj) { h = &g_disp_sig[i]; break; }
+    }
+    if (!h) {
+        h = &g_disp_sig[g_disp_sig_victim];
+        g_disp_sig_victim = (g_disp_sig_victim + 1) % DISP_SIG_SLOTS;
+        h->count = 0;
+        h->next = 0;
+    }
+    h->obj = va;
+    h->last[h->next].ms = (long long)GetTickCount64();
+    h->last[h->next].tid = (unsigned long long)GetCurrentThreadId();
+    h->last[h->next].caller = gcs_caller();
+    h->next = (h->next + 1) % DISP_SIG_HIST;
+    h->count++;
+}
+
 /* Signal a guest dispatcher object. Returns the previous state. */
 uint32_t xbox_dispatcher_signal(uint32_t va)
 {
@@ -1653,6 +1710,7 @@ uint32_t xbox_dispatcher_signal(uint32_t va)
     EnterCriticalSection(&g_disp_lock);
     prev = DISP_SIGNAL(va);
     DISP_SIGNAL(va) = 1;
+    disp_note_signal_locked(va);
     WakeAllConditionVariable(&g_disp_cv);
     LeaveCriticalSection(&g_disp_lock);
     return prev;
@@ -1726,6 +1784,7 @@ static uint32_t xbox_dispatcher_wait(uint32_t va, const long long *timeout_100ns
                     xbox_nv2a_swm_stats(&raised, &dropped);
                     ff_fired = 1;
                     DISP_SIGNAL(va) = 1;
+                    disp_note_signal_locked(va);
                     WakeAllConditionVariable(&g_disp_cv);
                     fprintf(stderr, "  [FREEZE-FIX] make-space wait on "
                             "0x%08X inside %lld ms with its wake lost: "
@@ -8198,6 +8257,19 @@ typedef struct {
      * knowing which wait. Reset at every dispatch. */
     volatile uint32_t wait_obj;
     volatile uint32_t wait_no_timeout;
+    /* Guest caller chain at the wait site (Shadow-nx steal item 8).
+     * The dispatch already records the direct caller; this holds the
+     * frames above it, scanned from the guest stack at wait entry the
+     * way xbox_guest_backtrace (kernel_rtl.c) and waitlog_grandparent
+     * (below) already scan it: words that land in the title's code
+     * range, bounded by the thread's guest stack top when known and by
+     * the scan length otherwise. Approximate by construction -- a stale
+     * value from an earlier call can look like a frame -- so the dump
+     * prints it as a chain to check, not a proven backtrace. Reset at
+     * every dispatch beside wait_obj. */
+#define KTHREAD_WAIT_CHAIN 5
+    volatile uint32_t wait_chain[KTHREAD_WAIT_CHAIN];
+    volatile int wait_chain_n;
     /* The thread's own mach port, recorded by the thread itself because only
      * it can ask for it. With this, a watchdog on another thread can read
      * this one's program counter -- which is the only way to see a thread
@@ -8214,6 +8286,29 @@ static void kthread_note_wait(uint32_t obj, int no_timeout)
     if (t_kthread) {
         t_kthread->wait_obj = obj;
         t_kthread->wait_no_timeout = no_timeout ? 1u : 0u;
+        /* Guest caller chain at the wait site. The dispatch already took
+         * the direct caller from [g_esp] before popping it, so the frames
+         * above it sit at g_esp+4 and up: scan for words in the title's
+         * code range, as waitlog_grandparent does for the lock helpers.
+         * Bounded by the thread's guest stack top when one is known
+         * (spawned workers) and by the scan length otherwise. */
+        {
+            uint32_t sp = g_esp;
+            uint32_t top = xbox_current_thread_stack_top();
+            int n = 0, i;
+            t_kthread->wait_chain_n = 0;
+            if (sp && g_xbox_code_hi) {
+                for (i = 1; i <= 64 && n < KTHREAD_WAIT_CHAIN; i++) {
+                    uint32_t addr = sp + (uint32_t)i * 4u;
+                    uint32_t word;
+                    if (top && addr >= top) break;
+                    word = BRIDGE_MEM32(addr);
+                    if (word >= g_xbox_code_lo && word < g_xbox_code_hi)
+                        t_kthread->wait_chain[n++] = word;
+                }
+                t_kthread->wait_chain_n = n;
+            }
+        }
     }
 }
 
@@ -8381,6 +8476,44 @@ static void kthread_report(void)
                     g_swm_raised, g_swm_dropped, g_swm_wake_deferred,
                     (unsigned)g_swm_head, (unsigned)g_swm_tail,
                     (int)g_swm_in_flight);
+            /* Per-object signal history: a wait that was never satisfied
+             * reads the same as one whose signaller fired at the wrong
+             * object without this. "Never signalled" is itself the
+             * diagnosis -- the wake never arrived, not the wait. */
+            {
+                int s, j;
+                const DispSigHist *h = NULL;
+                for (s = 0; s < DISP_SIG_SLOTS; s++)
+                    if (g_disp_sig[s].obj == k->wait_obj) { h = &g_disp_sig[s]; break; }
+                if (!h || !h->count)
+                    fprintf(stderr, "       wait object 0x%08X: never "
+                            "signalled since boot\n", k->wait_obj);
+                else {
+                    fprintf(stderr, "       wait object 0x%08X: signalled "
+                            "%lu time(s); last signals (newest first):\n",
+                            k->wait_obj, h->count);
+                    for (j = 0; j < DISP_SIG_HIST && (unsigned long)j < h->count; j++) {
+                        int idx = (h->next - 1 - j + 2 * DISP_SIG_HIST) % DISP_SIG_HIST;
+                        fprintf(stderr, "         - %lld ms ago by tid %llu "
+                                "from 0x%08X\n",
+                                now - h->last[idx].ms,
+                                h->last[idx].tid, h->last[idx].caller);
+                    }
+                }
+            }
+            /* Guest caller chain at the wait site: the direct caller first,
+             * then the frames above it. Approximate by construction (see
+             * KThreadState) -- a stale value can look like a frame. */
+            if (k->wait_chain_n > 0) {
+                int c;
+                fprintf(stderr, "       wait chain: 0x%08X", k->caller);
+                for (c = 0; c < k->wait_chain_n; c++)
+                    fprintf(stderr, " -> 0x%08X", k->wait_chain[c]);
+                fprintf(stderr, "\n");
+            } else {
+                fprintf(stderr, "       wait chain: 0x%08X (no further "
+                        "frames)\n", k->caller);
+            }
         }
         /* The loading-screen shape (issue #2's second log): a thread
          * parked in RtlEnterCriticalSection while the waiters pile up
@@ -8466,6 +8599,7 @@ static void kernel_thunk_dispatch(void)
         k->left_ms = 0;
         k->wait_obj = 0;
         k->wait_no_timeout = 0;
+        k->wait_chain_n = 0;
         k->calls++;
     }
 
