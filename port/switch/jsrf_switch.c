@@ -10,7 +10,8 @@
  *                             first launch unpacks into the folder
  *     save/                   the cache and the disk images
  *     settings                key=value lines, as on the other launchers
- *     Logs/last-run.log       this run's log (previous-run.log before it)
+ *     Logs/last-run.log       this run's log (the four before it:
+ *                               previous-run.log ... previous-run.4.log)
  *     tmp/                    TMPDIR (the platform layer's temp files)
  *
  * What the desktop launchers and the Android glue do before the engine
@@ -122,6 +123,12 @@ Result __wrap_threadCreate(Thread *t, ThreadFunc entry, void *arg,
 
 #ifndef JSRF_VERSION
 #define JSRF_VERSION "dev"
+#endif
+#ifndef JSRF_BUILD_DATE
+#define JSRF_BUILD_DATE "unknown"
+#endif
+#ifndef JSRF_BUILD_COMMIT
+#define JSRF_BUILD_COMMIT "unknown"
 #endif
 
 /* The in-game menu's About box asks the port for its version
@@ -339,7 +346,8 @@ static void drop_custom_tracks_readme(const char *dir)
     fclose(f);
 }
 
-/* Logs/last-run.log, the one before it kept as previous-run.log.
+/* Logs/last-run.log, the four before it kept as previous-run.log
+ * through previous-run.4.log.
  *
  * stdout and stderr (descriptors 1 and 2) are pointed at a device of
  * this file's own, so every write lands in memory and a thread moves it
@@ -459,7 +467,7 @@ static char s_logs_dir[1024];   /* <base>/Logs, for the profiler's file */
 static void open_log(const char *data)
 {
     static Thread flusher;
-    char logs[1024], last[1100], prev[1100];
+    char logs[1024], last[1100], prev[1100], prev2[1100], prev3[1100], prev4[1100];
     const char *d = getenv("JSRF_LOG_DIRECT");
     snprintf(logs, sizeof logs, "%s/Logs", data);
     snprintf(s_logs_dir, sizeof s_logs_dir, "%s", logs);
@@ -471,7 +479,13 @@ static void open_log(const char *data)
     mkdir_p(logs);
     snprintf(last, sizeof last, "%s/last-run.log", logs);
     snprintf(prev, sizeof prev, "%s/previous-run.log", logs);
-    remove(prev);
+    snprintf(prev2, sizeof prev2, "%s/previous-run.2.log", logs);
+    snprintf(prev3, sizeof prev3, "%s/previous-run.3.log", logs);
+    snprintf(prev4, sizeof prev4, "%s/previous-run.4.log", logs);
+    remove(prev4);
+    rename(prev3, prev4);
+    rename(prev2, prev3);
+    rename(prev, prev2);
     rename(last, prev);
     s_log_fd = open(last, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (s_log_fd < 0)
@@ -908,6 +922,7 @@ static void perf_reporter(void *arg)
     u64 pi[3] = { 0 }, pt[3] = { 0 };
     u32 mask = app_core_mask();
     int round = 0, c;
+    static u64 last_alive;      /* tick of the last [SWITCH] alive line */
     (void)arg;
     for (;; round++) {
         char line[160];
@@ -922,6 +937,19 @@ static void perf_reporter(void *arg)
             pi[c] = i; pt[c] = t;
         }
         if (round) fprintf(stderr, "%s\n", line);
+        /* Named heartbeat: one [SWITCH] alive line every 5 s, so a log
+         * that stops with these still coming reads as a hang. The loop
+         * wakes every 2 s; the tick check, not the round count, sets
+         * the 5 s spacing. */
+        {
+            u64 now = armGetSystemTick();
+            if (!last_alive)
+                last_alive = now;
+            else if (now - last_alive >= armGetSystemTickFreq() * 5) {
+                last_alive = now;
+                fprintf(stderr, "[SWITCH] alive\n");
+            }
+        }
 #if defined(JSRF_DEKO3D)
         if (round) {
             /* 4096, as in skeammer's caller: his full [perf] report is
@@ -1278,6 +1306,11 @@ int nv_switch_main(int argc, char **argv, int (*host)(void))
     setenv("TMPDIR", tmp, 1);
     fprintf(stderr, "[SWITCH] JSRF Unleashed %s\n[SWITCH] game: %s\n"
                     "[SWITCH] data: %s\n", JSRF_VERSION, game, base);
+    /* Build stamp: version + build date + commit, so a submitted log
+     * ties to a commit (tools/check_log.py matches this line against
+     * the repo's HEAD). */
+    fprintf(stderr, "[SWITCH] build %s (%s, commit %s)\n",
+            JSRF_VERSION, JSRF_BUILD_DATE, JSRF_BUILD_COMMIT);
     /* The base addr2line offsets in a crash report are relative to. */
     fprintf(stderr, "[SWITCH] module base %p\n", (void *)module_base());
     fprintf(stderr, "[SWITCH] options:%s\n", s_env_files ? s_env_seen
