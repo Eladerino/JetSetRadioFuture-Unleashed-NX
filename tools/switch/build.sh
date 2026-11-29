@@ -334,6 +334,13 @@ write_default_options() {
         "# chasing a freeze; normally the log is written every 0.25 s." \
         "log_direct=0" \
         "" \
+        "# 1 = watch the clocks and hold them at stock (1020/384/1331 MHz)," \
+        "# re-applying them if sys-clk or the system moves them, and" \
+        "# restoring the originals on exit. Off for normal play: JSRF" \
+        "# never sets clocks unless this is on. Optional overrides," \
+        "# capped at stock: clock_cpu=1020 clock_gpu=384 clock_mem=1331." \
+        "clock_watch=0" \
+        "" \
         "# Log time spent busy-waiting (spinning)." \
         "JSRF_SPIN_LOG=0" \
         "" \
