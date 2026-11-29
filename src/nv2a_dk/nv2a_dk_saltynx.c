@@ -28,7 +28,9 @@
  *
  * The switch: options.txt `saltynx_overlay` (env RECOMP_DK_ + SALTYNX
  * + _OVERLAY, kept as two adjacent literals below so no space can creep
- * between SALTY and NX). On unless the variable says 0. No menu row: this is polish, not a feature.
+ * between SALTY and NX). Off unless the variable says 1: Boot 4 showed
+ * the wedged SaltySD connect stalls the engine even from a background
+ * thread, so the writer ships off. No menu row: this is polish, not a feature.
  *
  * What is written, and what is never touched: every present the writer
  * stores the frame interval into the 10-tick ring, bumps the render and
@@ -71,7 +73,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The switch: on unless the variable says 0. */
+/* The switch: off unless the variable says 1. */
 #define DK_SALTYNX_ENV "RECOMP_DK_SALTY" "NX_OVERLAY"
 
 /* SaltySD service commands (SaltyNX.h: 0 ends the session, 6 reserves
@@ -396,7 +398,7 @@ void dk_saltynx_present(uint32_t render_w, uint32_t render_h,
     uint64_t now, freq;
     if (s_enabled < 0) {
         const char *e = getenv(DK_SALTYNX_ENV);
-        s_enabled = !(e && e[0] == '0');
+        s_enabled = (e && e[0] == '1');
     }
     if (!s_enabled)
         return;
