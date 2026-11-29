@@ -48,6 +48,13 @@
 #include <time.h>     /* clock_gettime, nanosleep: FLIPQ module + vblank grid */
 void xbox_guest_lock_acquire(void);
 void xbox_guest_lock_release(void);
+/* Host-thread reap counters + reap pass (win32_compat.c). Declared here
+ * rather than included: this TU never includes win32_compat.h (its
+ * CreateThread/CloseHandle calls already rely on the same arrangement). */
+void w32_thread_counters(unsigned long *started, unsigned long *reaped,
+                         unsigned long *pending, unsigned long *dropped,
+                         unsigned long *failed);
+void w32_reap_done_now(void);
 static void kernel_freeze_watch(void); /* see the bottom of this file */
 
 #ifndef MAXIMUM_WAIT_OBJECTS
@@ -8330,6 +8337,17 @@ static void kthread_report(void)
     long long now = (long long)GetTickCount64();
     long i, n = g_kthread_n;
     fprintf(stderr, "  [THREADS] %ld guest threads have called the kernel:\n", n);
+    {   /* Host-thread reap counters: the churn rate that decides whether
+         * the reap matters, printed with every dump so a stall log always
+         * carries it. running = started - reaped - pending. */
+        unsigned long th_started, th_reaped, th_pending, th_dropped, th_failed;
+        w32_thread_counters(&th_started, &th_reaped, &th_pending,
+                            &th_dropped, &th_failed);
+        fprintf(stderr, "  [THREADS] host threads: started=%lu reaped=%lu "
+                "pending=%lu running=%lu dropped=%lu create_failed=%lu\n",
+                th_started, th_reaped, th_pending,
+                th_started - th_reaped - th_pending, th_dropped, th_failed);
+    }
     for (i = 0; i < n && i < KTHREAD_SLOTS; i++) {
         const KThreadState *k = &g_kthreads[i];
         long long age = now - (k->left_ms ? k->left_ms : k->entered_ms);
@@ -8764,6 +8782,93 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
     g_ordinal_remap_count = count;
 }
 
+#if defined(__SWITCH__)
+/* Boot self-test for the host-thread reap + guest-stack pool (Shadow-nx
+ * steal item 5, re-implemented from the mechanism description; no Shadow
+ * code copied, JSRF is MIT).
+ *
+ * Host half: spawn 64 threads that return at once, wait boundedly for
+ * every one to be accounted for (reaped on a later spawn's reap pass, or
+ * still on the done list), run a final reap pass, and require all 64
+ * reaped with none pending and no create failure. Guest half: drain the
+ * guest-stack pool until AllocThreadStack refuses, free every stack, and
+ * require one more allocation to succeed -- the pool refills. The guest
+ * half runs here, before the game starts, so the pool is empty and the
+ * drain count is the pool's whole size; nothing of the game's is live
+ * yet to confuse it.
+ *
+ * Diagnostic only: a FAILED line changes nothing -- the game still
+ * starts, and the counters in the [THREADS] report are the ongoing
+ * record. If the host half fails, the reap is not working; if the guest
+ * half fails, the pool is not refilling. Either way the flight log is
+ * the evidence, not this line alone. */
+static DWORD WINAPI xbox_selftest_thread(LPVOID param)
+{
+    (void)param;
+    return 0;
+}
+
+static void xbox_thread_selftest(void)
+{
+#define XB_SELFTEST_HOST_THREADS 64
+#define XB_SELFTEST_GUEST_STACKS 16
+    unsigned long started0 = 0, reaped0 = 0, pending0 = 0, dropped0 = 0, failed0 = 0;
+    unsigned long started1 = 0, reaped1 = 0, pending1 = 0, dropped1 = 0, failed1 = 0;
+    unsigned long reaped_delta, failed_delta, dropped_delta;
+    int created = 0, i, nstacks = 0, guest_ok = 0, guest_refill = 0;
+    uint32_t stacks[XB_SELFTEST_GUEST_STACKS];
+    long waits = 0;
+
+    w32_thread_counters(&started0, &reaped0, &pending0, &dropped0, &failed0);
+    for (i = 0; i < XB_SELFTEST_HOST_THREADS; i++) {
+        HANDLE h = CreateThread(NULL, 0, xbox_selftest_thread, NULL, 0, NULL);
+        if (!h) break;
+        created++;
+        CloseHandle(h);   /* drop the caller's ref; the trampoline owns the other */
+    }
+    /* Bounded wait for every spawned thread to finish: each later spawn's
+     * reap pass may already have joined some, the rest sit on the done
+     * list. 5 s is far above a return-at-once thread's lifetime; timing
+     * out here is itself the failure to report. */
+    while (waits < 500) {
+        w32_thread_counters(&started1, &reaped1, &pending1, &dropped1, &failed1);
+        if (reaped1 - reaped0 + pending1 >= (unsigned long)created) break;
+        usleep(10000);
+        waits++;
+    }
+    w32_reap_done_now();
+    w32_thread_counters(&started1, &reaped1, &pending1, &dropped1, &failed1);
+    reaped_delta = reaped1 - reaped0;
+    failed_delta = failed1 - failed0;
+    dropped_delta = dropped1 - dropped0;
+
+    for (i = 0; i < XB_SELFTEST_GUEST_STACKS; i++) {
+        stacks[i] = xbox_AllocThreadStack();
+        if (!stacks[i]) break;
+        nstacks++;
+    }
+    guest_ok = (nstacks > 0);
+    for (i = 0; i < nstacks; i++) xbox_FreeThreadStack(stacks[i]);
+    if (guest_ok) {
+        uint32_t refill = xbox_AllocThreadStack();
+        guest_refill = (refill != 0);
+        if (refill) xbox_FreeThreadStack(refill);
+    }
+
+    fprintf(stderr, "  [THREADS] self-test: host %d/%d threads reaped, "
+            "%lu create failures, %lu dropped; guest stacks %d handed out, "
+            "refill %s: %s\n",
+            (int)reaped_delta, created, failed_delta, dropped_delta,
+            nstacks, guest_refill ? "ok" : "FAILED",
+            (reaped_delta == (unsigned long)created && pending1 == 0
+             && failed_delta == 0 && dropped_delta == 0
+             && guest_ok && guest_refill) ? "PASSED" : "FAILED");
+    fflush(stderr);
+#undef XB_SELFTEST_HOST_THREADS
+#undef XB_SELFTEST_GUEST_STACKS
+}
+#endif /* __SWITCH__ */
+
 void xbox_kernel_bridge_init(void)
 {
     int i;
@@ -8901,6 +9006,12 @@ void xbox_kernel_bridge_init(void)
             resolved, g_thunk_table_count, bridged, unbridged);
     fprintf(stderr, "  Synthetic VA range: 0x%08X-0x%08X\n",
             KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
+
+#if defined(__SWITCH__)
+    /* Boot self-test for the host-thread reap + guest-stack pool. Runs
+     * once, before the game starts; diagnostic only, never fatal. */
+    xbox_thread_selftest();
+#endif
 
 }
 
