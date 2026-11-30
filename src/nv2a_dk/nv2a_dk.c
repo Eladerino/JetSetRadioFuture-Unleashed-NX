@@ -126,7 +126,6 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern int nv2a_widescreen(void);
 extern int nv2a_wide_stretch(void);
 extern int nv2a_wide_scene(void);
-extern float nv2a_wide_squeeze(void);
 
 /* ── The device, the queue, command memory ─────────────────────────── */
 
@@ -730,7 +729,6 @@ typedef struct {                        /* VsDraw, std140 */
     float    fogp[4];                   /* SET_FOG_PARAMS 0, 1 */
     uint32_t fogm[4];                   /* FOG_ENABLE, FOG_MODE, FOG_GEN_MODE */
     float    fogpl[4];                  /* SET_FOG_PLANE */
-    float    wide[4];                   /* true-wide clip-x transform: k, a, 0, 0 */
 } UboVsDraw;
 _Static_assert(sizeof(UboVsDraw) <= UBO_VSD_SZ, "VsDraw fits its slot");
 
@@ -2537,7 +2535,6 @@ static uint8_t s_stage_amin[4];         /* each bound stage's (bind_stage) */
 static uint32_t s_tex_content;          /* the texture tex_get last returned */
 static uint32_t s_stage_content[4];     /* each bound stage's (bind_stage) */
 static uint32_t s_stage_rt[4];          /* the stage samples a render target */
-static uint32_t s_stage_hud[4];         /* the stage's texture is the HUD sheet */
 
 static uint8_t amin_class(uint32_t a)   /* 0..255 */
 {
@@ -2920,87 +2917,6 @@ static int wide_hud_sheet(uint32_t va, uint32_t w, uint32_t h, uint32_t color,
     return hit;
 }
 
-/* Wide knobs (WIDE5 §6; the GL defaults, latched once). RECOMP_WIDE_HUD:
- * the HUD anchor + chain; on by default, =0 off. RECOMP_WIDE_FILL: the
- * wide fill; on by default, =0 off. RECOMP_WIDE_FX_FULL: the
- * surface-sample exception; on by default, =0 off. RECOMP_WIDE_NOSQUEEZE:
- * test only -- presence in the environment (any value) measures and logs
- * the classification but applies identity. */
-static int wide_hud_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *v = getenv("RECOMP_WIDE_HUD");
-        on = !(v && v[0] == '0');
-    }
-    return on;
-}
-
-static int wide_fill_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *v = getenv("RECOMP_WIDE_FILL");
-        on = !(v && v[0] == '0');
-    }
-    return on;
-}
-
-static int wide_fx_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *v = getenv("RECOMP_WIDE_FX_FULL");
-        on = !(v && v[0] == '0');
-    }
-    return on;
-}
-
-static int wide_nosqueeze_on(void)
-{
-    static int on = -1;
-    if (on < 0)
-        on = getenv("RECOMP_WIDE_NOSQUEEZE") ? 1 : 0;
-    return on;
-}
-
-/* The known text sheets (capture flight, Nov 25): 0x719DCBF8 is the
- * menu/UI sheet -- the char-select big overlay, the name-row draws and
- * the pause banners all sample it -- and 0xE8C5F12C is the name-row
- * region sheet. The dialogue/menu text-sheet hashes are still UNKNOWN
- * (the dialogue scene was never captured -- now known to be drivable
- * with the driver's bare-seq stick input, per the minimap mapping
- * flight, so the hash is pending a future capture flight, not
- * unobtainable); the dialogue sheet joins this set when a capture
- * finds it. Do not guess it. */
-static int wide_text_sheet(uint32_t content)
-{
-    return content == 0x719DCBF8u || content == 0xE8C5F12Cu;
-}
-
-/* Wide: does this draw need its attr-0 box measured (the classifier's
- * squeeze/anchor/fill tests read it)? Only in a wide scene, on a
- * 640x480 clip, for a flat draw (the 2D squeeze + HUD anchor) or a
- * 3-8 vertex fixed-function draw (the wide fill). 3D draws never need
- * it: the box is only for candidates (design §6.2), and flat draws are
- * a handful per frame, so the walk costs nothing in practice. The
- * program mask is already pushed for xf 2 by here (vp_push_program
- * runs before upload_draw). */
-static int wide_need_box(const Nv2aRawBatch *b)
-{
-    if (!nv2a_wide_scene())
-        return 0;
-    if (b->surface.width != 640 || b->surface.height != 480)
-        return 0;
-    if (b->xform == 0)
-        return 1;
-    if (b->xform == 2 && s_prog_inputs == 0x1F9B)
-        return 1;
-    if (b->xform == 1 && b->vertex_count >= 3 && b->vertex_count <= 8)
-        return 1;
-    return 0;
-}
-
 /* Stage i's texture handle and texcoord scale, from the method shadow. */
 static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
 {
@@ -3016,7 +2932,6 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
     s_stage_amin[i] = 2;                /* the stand-in is (0, 0, 0, 1) */
     s_stage_content[i] = 0;
     s_stage_rt[i] = 0;
-    s_stage_hud[i] = 0;
     if (!(control0 & 0x40000000u) || !regs[base] || !b->tex_va[i])
         return dkMakeTextureHandle(DESC_DUMMY, 0);
     va = b->tex_va[i];
@@ -3075,7 +2990,7 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
         /* Stage 0's sheet census ([WIDEHUD] lines): the HUD test itself
          * is step 3's; this call only logs the candidates. */
         if (i == 0 && desc != DESC_DUMMY)
-            s_stage_hud[i] = wide_hud_sheet(va, w, h, color, s_tex_content);
+            wide_hud_sheet(va, w, h, color, s_tex_content);
     }
     /* Clamped to the border colour on an axis: that colour is sampled too. */
     {
@@ -4896,13 +4811,6 @@ static DkVtxAttribSize vsize(uint32_t bits, uint32_t n)
  * the draw log is latched, so the scan costs nothing otherwise. */
 static float s_dl_box[6];                /* xlo xhi ylo yhi zlo zhi */
 static int   s_dl_box_ok;
-/* The attr-0 data draw_log_extents resolved, for the wide fill test
- * (wide_classify): the ring copy's base, stride and component count.
- * Valid only when s_dl_a0_ok; set only for draws wide_need_box() picks,
- * so a 3D draw never pays for it. */
-static const uint8_t *s_dl_a0_base;
-static uint32_t s_dl_a0_stride, s_dl_a0_sz;
-static int   s_dl_a0_ok;
 
 static void draw_log_extents(const Nv2aRawBatch *b, const uint8_t *dst,
                              uint32_t pack_at, uint32_t np, const uint32_t *slot,
@@ -4913,7 +4821,6 @@ static void draw_log_extents(const Nv2aRawBatch *b, const uint8_t *dst,
     const uint8_t *base;
     uint32_t stride;
     s_dl_box_ok = 0;
-    s_dl_a0_ok = 0;
     if (!nv)
         return;
     if (!(b->attr_present & 1u)) {
@@ -4942,12 +4849,6 @@ static void draw_log_extents(const Nv2aRawBatch *b, const uint8_t *dst,
     }
     if (sz < 1) sz = 1;
     if (sz > 4) sz = 4;
-    /* The layout, for the wide fill test (wide_classify reads the
-     * attr-0 vec4s from the same ring copy). */
-    s_dl_a0_base = base;
-    s_dl_a0_stride = stride;
-    s_dl_a0_sz = sz;
-    s_dl_a0_ok = 1;
     for (v = 0; v < nv; v++) {
         const float *f = (const float *)(base + (size_t)v * stride);
         float p[3] = { f[0], sz > 1 ? f[1] : 0.0f, sz > 2 ? f[2] : 0.0f };
@@ -5061,11 +4962,7 @@ static uint32_t upload_draw(const Nv2aRawBatch *b, DkIdxFormat *ifmt)
         }
     }
     s_st.t_copy += armGetSystemTick() - t_copy0;
-    /* The box, for the draw log and for the wide classifier: measured
-     * whenever the log is on, or whenever this draw is a wide candidate
-     * (wide_need_box -- a flat draw, or a 3-8 vertex fixed-function one,
-     * in a wide scene). 3D draws never pay for it. */
-    if (draw_log_on() || wide_need_box(b))
+    if (draw_log_on())
         draw_log_extents(b, dst, pack_at, np, slot, run, of_run);
 
     /* One buffer binding per attribute, so a big stride or offset never
@@ -5750,278 +5647,6 @@ static uint32_t fs_memo_slot(const uint32_t *k)
     return (h ^ (h >> 16)) & (FS_MEMO - 1);
 }
 
-/* ── True widescreen: per-draw classification (WIDE5 §6, steps 2-3) ────
- *
- * Port of the OpenGL renderer's wide rules (WIDE5-GL-WIDE-SPEC.md §§2-6)
- * to the DK executor, following Shaolin Monks' ClassifyShaders shape
- * (classify per draw from program/texture/geometry state, then apply
- * the compensation) but as one clip-space transform in u_wide
- * (nv2a_clip: c.x = k*c.x + a*c.w) instead of a shader variant -- the
- * DK funnel makes a uniform sufficient (design §2). Computed per draw
- * in dk_draw_raw_body after upload_draw (the attr-0 box is measured
- * there) and before the VSD push, so the transform reaches the GPU.
- *
- * The guest already widened the camera in a wide scene
- * (nv2a_wide_scene, recomp_manual.c), so a 3D draw needs no transform
- * (k=1, a=0) -- it IS the widened scene -- while a flat overlay must
- * be squeezed back into the middle 4:3 (k=s) so present()'s un-squeeze
- * lands it where the title put it. The classes:
- *   FLAT: flat overlay, span < 1.8 in both axes (k=s, a=0).
- *   HUD: flat HUD-sheet piece (k=s, a=side*(1-s)); arms the chain.
- *   HUDCHAIN: the following <=32-vertex non-flat sheet draw (k=1/s,
- *     a=0) -- the exact undo of the guest hook, restoring authored
- *     position and width (design §6.4: the ~1.25% seam vs the flat
- *     digits beside it is flight-judged).
- *   TEXT: flat draw of a known text sheet (k=s, a=0).
- *   FILL: fixed-function 3-8 vertex quad whose corners sit on the
- *     squeezed middle 4:3 (k=1/s, a=0) -- the boost heat haze.
- *   SHIFT: non-flat 3D draw in a <600px type-0 window clip (k=1,
- *     a=(1-s)*(centre-320)/320) -- the character-select previews.
- *   FXSKIP (log only): a squeeze candidate that samples a render
- *     target, so the FX exception leaves it alone (k=1, a=0).
- * The dialogue text-sheet hash is still UNKNOWN (the dialogue scene
- * was never captured -- now known to be drivable with the driver's
- * bare-seq stick input, per the minimap mapping flight, so the hash is
- * pending a future capture flight, not unobtainable): TEXT covers only
- * the two sheets the capture flight identified (719DCBF8 the menu/UI
- * sheet, E8C5F12C the name-row region). The dialogue sheet joins
- * wide_text_sheet() when a capture finds it; do not guess it.
- *
- * Gates: the master gate is a live wide scene (nv2a_wide_scene) -- in
- * stretch or 4:3 nothing classifies and u_wide stays identity. The HUD
- * anchor/chain additionally need RECOMP_WIDE_HUD (default on, =0 off);
- * the fill needs RECOMP_WIDE_FILL (default on, =0 off); the FX
- * exception needs RECOMP_WIDE_FX_FULL (default on, =0 off).
- * RECOMP_WIDE_NOSQUEEZE (test only, any value) measures and logs the
- * classification but applies identity -- the capture flight's
- * measure-only knob.
- *
- * The box (s_dl_box) is only read for draws already known flat (xf 0,
- * or xf 2 with the pass-through mask): for those, attr-0 IS the screen
- * position. Program-scaled non-flat draws (E1: draw 0's box 4x the
- * surface; the pause icons' negative-y boxes) never reach the box --
- * the flat test excludes them first -- so the §6.2 CPU-side oPos
- * fallback is NOT built: the capture flight's flat draws all have
- * their boxes inside the clip, and the three that do not are all
- * excluded by other gates (the 512x512 window renders by the clip
- * gate, the full-frame RT copy by the span test and the FX exception,
- * the degenerate -1..-1 quad has no texture). The flat test's clip
- * gate (640x480) also excludes the window renders.
- *
- * [WIDE] lines: one per classified draw, while the draw log is latched
- * (RECOMP_DK_DRAW_LOG) -- not subject to the [DRAW] 300-draw cap, so a
- * HUD draw late in a 1093-draw gameplay frame still logs. The
- * classification itself (the uniform) does not depend on the log. */
-enum { WIDE_NONE = 0, WIDE_FLAT, WIDE_HUD, WIDE_HUDCHAIN, WIDE_TEXT,
-       WIDE_FILL, WIDE_SHIFT, WIDE_FXSKIP };
-
-static const char *wide_class_name(int c)
-{
-    switch (c) {
-    case WIDE_FLAT: return "FLAT";
-    case WIDE_HUD: return "HUD";
-    case WIDE_HUDCHAIN: return "HUDCHAIN";
-    case WIDE_TEXT: return "TEXT";
-    case WIDE_FILL: return "FILL";
-    case WIDE_SHIFT: return "SHIFT";
-    case WIDE_FXSKIP: return "FXSKIP";
-    default: return "NONE";
-    }
-}
-
-/* The HUD chain's state (GL spec §2c): the side the last flat HUD piece
- * anchored to, and the draw-in-frame index the next link must be.
- * Reset every frame: a chain never spans a frame boundary (GL does not
- * reset it, but a cross-frame link would be a false one -- the HUD
- * layout is per frame). */
-static uint32_t s_wide_hud_next = 0xFFFFFFFFu;
-static int      s_wide_hud_side;
-static uint32_t s_wide_chain_frame = 0xFFFFFFFFu;
-
-/* The wide fill (GL spec §5): a fixed-function 3-8 vertex draw whose
- * corners, through the composite matrix and the shader's own viewport
- * mapping, land on the squeezed middle 4:3 -- NDC x in [-s, s], y in
- * [-1, 1], each within 0.8% of the width (0.016 NDC). The boost dash's
- * heat haze is the case: a bump-mapped quad over a copy of the scene,
- * sized to fill the 4:3 view, which through the widened camera covers
- * only the middle 4:3. UNVALIDATED: no boost scene was captured, so no
- * haze draw has been seen through this test -- the acceptance flight's
- * boost scene (design §8.5) is the judge. Reads the attr-0 vec4s from
- * the layout draw_log_extents stashed (s_dl_a0_*); a draw without one
- * (no array, or a non-float direct position) fails. The composite is
- * row-major (clip[i] = dot(row i, p), nv2a_backend.h); the viewport
- * mapping mirrors nv2a_vs_fixed.glsl exactly (composite, then +vpoff,
- * then *aa, then u_surf). ndc[] takes the corners on success. */
-static int wide_fill_test(const Nv2aRawBatch *b, float s, float ndc[4])
-{
-    uint32_t nv = b->vertex_count, v;
-    float xlo = 1e30f, xhi = -1e30f, ylo = 1e30f, yhi = -1e30f;
-    float tol = 0.016f;
-    const float *m = b->composite;
-    float vpx = b->vp_offset[0], vpy = b->vp_offset[1];
-    float aax = b->aa_sx > 0 ? b->aa_sx : 1.0f, aay = b->aa_sy > 0 ? b->aa_sy : 1.0f;
-    float sx = 2.0f / (float)b->surface.width, sy = 2.0f / (float)b->surface.height;
-
-    if (!s_dl_a0_ok || nv < 3 || nv > 8)
-        return 0;
-    for (v = 0; v < nv; v++) {
-        const float *f = (const float *)(s_dl_a0_base + (size_t)v * s_dl_a0_stride);
-        float p[4] = { f[0], s_dl_a0_sz > 1 ? f[1] : 0.0f,
-                       s_dl_a0_sz > 2 ? f[2] : 0.0f,
-                       s_dl_a0_sz > 3 ? f[3] : 1.0f };
-        float X = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3] * p[3];
-        float Y = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7] * p[3];
-        float W = m[12] * p[0] + m[13] * p[1] + m[14] * p[2] + m[15] * p[3];
-        float nx, ny;
-        if (!(W > 1e-6f))
-            return 0;
-        nx = ((X / W + vpx) * aax) * sx - 1.0f;
-        ny = 1.0f - ((Y / W + vpy) * aay) * sy;
-        if (nx < xlo) xlo = nx;
-        if (nx > xhi) xhi = nx;
-        if (ny < ylo) ylo = ny;
-        if (ny > yhi) yhi = ny;
-    }
-    ndc[0] = xlo; ndc[1] = xhi; ndc[2] = ylo; ndc[3] = yhi;
-    return xlo > -s - tol && xlo < -s + tol
-        && xhi > s - tol && xhi < s + tol
-        && ylo > -1.0f - tol && ylo < -1.0f + tol
-        && yhi > 1.0f - tol && yhi < 1.0f + tol;
-}
-
-/* The per-draw classification (WIDE5 §6.3). Sets vd->wide to (k, a, 0, 0)
- * and returns the class. Identity (1, 0) whenever wide is off, and for
- * every 3D draw: the guest already widened those. */
-static int wide_classify(const Nv2aRawBatch *b, const uint32_t *r, UboVsDraw *vd)
-{
-    float s = 0.75f, k = 1.0f, a = 0.0f;
-    int cls = WIDE_NONE, flat = 0, squeeze = 0, side = 0, i, fx = 0;
-    uint32_t dif = s_draws - s_draws_at_begin;
-    float nxlo = 0.0f, nxhi = 0.0f, nylo = 0.0f, nyhi = 0.0f;
-    float fill_ndc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-    vd->wide[0] = 1.0f; vd->wide[1] = 0.0f; vd->wide[2] = 0.0f; vd->wide[3] = 0.0f;
-    if (!nv2a_wide_scene())
-        return WIDE_NONE;
-    s = nv2a_wide_squeeze();
-    if (s_frames != s_wide_chain_frame) {
-        s_wide_hud_next = 0xFFFFFFFFu;
-        s_wide_hud_side = 0;
-        s_wide_chain_frame = s_frames;
-    }
-    /* Flat: pre-transformed by construction, or the VP pass-through
-     * (inputs == 0x1F9B), on a 640x480 clip. */
-    flat = b->surface.width == 640 && b->surface.height == 480
-        && (b->xform == 0 || (b->xform == 2 && s_prog_inputs == 0x1F9B));
-    if (flat && s_dl_box_ok) {
-        float cw = (float)b->surface.width, ch = (float)b->surface.height;
-        nxlo = s_dl_box[0] * 2.0f / cw - 1.0f;
-        nxhi = s_dl_box[1] * 2.0f / cw - 1.0f;
-        nylo = 1.0f - s_dl_box[3] * 2.0f / ch;
-        nyhi = 1.0f - s_dl_box[2] * 2.0f / ch;
-        /* The 2D squeeze: an overlay, not a backdrop (span < 1.8 in
-         * both axes). Full-span draws are backdrops/fades -- leave. */
-        if (nxhi - nxlo < 1.8f && nyhi - nylo < 1.8f)
-            squeeze = 1;
-    }
-    /* The surface-sample / FX exception: a draw sampling a surface the
-     * title drew (boost-blur feedback) is not squeezed -- squeezed, each
-     * copy put the whole wide picture into a 4:3 box and the feedback
-     * smeared frame after frame. Gated by RECOMP_WIDE_FX_FULL. */
-    if (squeeze && wide_fx_on()) {
-        for (i = 0; i < 4; i++)
-            if (s_stage_rt[i]) { fx = 1; break; }
-        if (fx)
-            squeeze = 0;
-    }
-    if (flat && squeeze && wide_hud_on() && s_stage_hud[0]) {
-        /* HUD edge anchoring: a flat HUD-sheet piece that squeezed. Side
-         * from the NDC extents; a centred piece anchors nothing and
-         * disarms the chain. */
-        side = nxlo >= 0.1f ? 1 : nxhi <= -0.1f ? -1 : 0;
-        a = (float)side * (1.0f - s);
-        s_wide_hud_side = side;
-        s_wide_hud_next = side ? dif + 1 : 0xFFFFFFFFu;
-        cls = WIDE_HUD;
-        k = s;
-    } else if (!flat && wide_hud_on() && b->vertex_count <= 32 && s_wide_hud_side
-               && dif == s_wide_hud_next && s_stage_hud[0]) {
-        /* HUD chain: the immediately following <=32-vertex non-flat sheet
-         * draw (the can, the rival icon). k = 1/s is the exact undo of
-         * the guest hook, restoring authored position and width. */
-        cls = WIDE_HUDCHAIN;
-        k = 1.0f / s;
-        a = 0.0f;
-        s_wide_hud_next = dif + 1;
-    } else if (flat && squeeze) {
-        /* A flat overlay that squeezed: a text sheet, or a plain flat. */
-        cls = wide_text_sheet(s_stage_content[0]) ? WIDE_TEXT : WIDE_FLAT;
-        k = s;
-        a = 0.0f;
-    } else if (flat && fx) {
-        cls = WIDE_FXSKIP;
-    } else if (!flat && b->xform == 1 && wide_fill_on()
-               && b->surface.width == 640 && b->surface.height == 480
-               && wide_fill_test(b, s, fill_ndc)) {
-        /* Wide fill: the heat-haze quad, widened to cover the frame. */
-        cls = WIDE_FILL;
-        k = 1.0f / s;
-        a = 0.0f;
-        nxlo = fill_ndc[0]; nxhi = fill_ndc[1];
-        nylo = fill_ndc[2]; nyhi = fill_ndc[3];
-    } else if (!flat && b->surface.width == 640 && b->surface.height == 480
-               && r[0x2B4 / 4] == 0) {
-        /* Framed-3D shift: a non-flat 3D draw in a <600px type-0 window
-         * clip (the character-select previews). The window clip comes
-         * from the method shadow (M_SET_WINDOW_CLIP_*); the executor
-         * shadows every method it has no handler for, so the values are
-         * the title's last written ones, exactly as GL's wclip_valid
-         * never clears. The shift's sign is the GL formula's as stated
-         * (a > 0 for a window right of centre); the GL application site
-         * is unverified and the comment says the view moves toward the
-         * centre, so the acceptance flight's character select (design
-         * §8.1) judges the direction -- if the preview moves the wrong
-         * way, negate a. */
-        uint32_t x0 = r[0x2C0 / 4] & 0xFFFu;
-        uint32_t x1 = (r[0x2C0 / 4] >> 16) & 0xFFFu;
-        uint32_t y0 = r[0x2E0 / 4] & 0xFFFu;
-        uint32_t y1 = (r[0x2E0 / 4] >> 16) & 0xFFFu;
-        if (x1 > x0 && y1 > y0 && x1 - x0 + 1 < 600u) {
-            float centre = 0.5f * (float)(x0 + x1 + 1);
-            cls = WIDE_SHIFT;
-            k = 1.0f;
-            a = (1.0f - s) * (centre - 320.0f) / 320.0f;
-        }
-    }
-    if (cls != WIDE_NONE && draw_log_on()) {
-        /* One [WIDE] line per classified draw, while the draw log is
-         * latched -- not subject to the [DRAW] 300-draw cap, so a HUD
-         * draw late in a 1093-draw gameplay frame still logs. The
-         * printed k/a are the classified ones (what the classifier
-         * decided); under RECOMP_WIDE_NOSQUEEZE they are not applied. */
-        char t0[24];
-        if (s_stage_rt[0])
-            snprintf(t0, sizeof t0, "0x%08X(rt)", b->tex_va[0]);
-        else if (s_stage_content[0])
-            snprintf(t0, sizeof t0, "%08X", s_stage_content[0]);
-        else
-            snprintf(t0, sizeof t0, "-");
-        if (flat || cls == WIDE_FILL)
-            fprintf(stderr, "[WIDE] f%u %4u %-8s k=%.4g a=%+.4g tex0=%s ndc x[%.2f..%.2f] y[%.2f..%.2f]\n",
-                    s_frames, dif, wide_class_name(cls), (double)k, (double)a, t0,
-                    nxlo, nxhi, nylo, nyhi);
-        else
-            fprintf(stderr, "[WIDE] f%u %4u %-8s k=%.4g a=%+.4g tex0=%s\n",
-                    s_frames, dif, wide_class_name(cls), (double)k, (double)a, t0);
-    }
-    if (wide_nosqueeze_on()) {
-        /* Measure only: the classification is logged, nothing moves. */
-        k = 1.0f; a = 0.0f;
-    }
-    vd->wide[0] = k; vd->wide[1] = a; vd->wide[2] = 0.0f; vd->wide[3] = 0.0f;
-    return cls;
-}
-
 static void dk_draw_raw_body(const Nv2aRawBatch *b)
 {
     const uint32_t *r = b->regs;
@@ -6123,10 +5748,11 @@ static void dk_draw_raw_body(const Nv2aRawBatch *b)
     vd.flags[0] = (mul_zero_on() ? 1u : 0u) | (s_prog_writes_c ? 2u : 0u)
                 | (zclamp_vertex() ? 4u : 0u) | (lit ? 8u : 0u) | (texed ? 16u : 0u);
     memcpy(vd.attr, b->attr_const, sizeof vd.attr);
-    /* The VSD push waits until after upload_draw: the wide classifier
-     * (wide_classify, below) needs the attr-0 box upload_draw measures,
-     * and it sets vd.wide. The push itself is unchanged -- it still
-     * goes out before the draw, and only when vd changed. */
+    if (memcmp(&vd, &s_sh_vsd, sizeof vd)) {
+        s_sh_vsd = vd;
+        dkCmdBufPushConstants(s_cmd, s_ubo + UBO_VSD, UBO_VSD_SZ, 0, sizeof vd, &vd);
+        s_st.b_push += sizeof vd;
+    }
 
     /* The fragment stage's. */
     memset(&fd, 0, sizeof fd);
@@ -6281,15 +5907,7 @@ static void dk_draw_raw_body(const Nv2aRawBatch *b)
     /* The draw log runs here, after upload_draw: box= is measured from
      * the ring copy it just made, and s_draws has not been bumped for
      * this draw yet, so s_draws - s_draws_at_begin is its 0-based index
-     * in the frame. The wide classifier runs here for the same reason,
-     * and the VSD push follows it, so a classified draw's u_wide
-     * reaches the GPU before the draw. */
-    wide_classify(b, r, &vd);
-    if (memcmp(&vd, &s_sh_vsd, sizeof vd)) {
-        s_sh_vsd = vd;
-        dkCmdBufPushConstants(s_cmd, s_ubo + UBO_VSD, UBO_VSD_SZ, 0, sizeof vd, &vd);
-        s_st.b_push += sizeof vd;
-    }
+     * in the frame. */
     if (draw_log_on())
         draw_log(b, r);
     dkCmdBufDrawIndexed(s_cmd, (DkPrimitive)(b->prim - 1), n, 1, 0, 0, 0);
