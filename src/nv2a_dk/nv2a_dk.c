@@ -88,9 +88,9 @@
  *   RECOMP_DK_DRAWSYNC=1    every draw waited for alone (=<n>: from n seconds
  *                           in), so a GPU fault names its draw (slow)
  *   RECOMP_DK_NODRAW=1      phase 1 behaviour: draws counted, not drawn
- *   RECOMP_DK_SALTYNX_OVERLAY=1   SaltyNX overlay writer (default off: fps +
+ *   RECOMP_DK_SALTYNX_OVERLAY=0   no SaltyNX overlay writer (default on: fps +
  *                           resolution into SaltyNX's shared page for
- *                           Status Monitor Overlay; unset or =0 disables it)
+ *                           Status Monitor Overlay; no-op without SaltyNX)
  *   RECOMP_VSH_MUL_ZERO=0   IEEE multiplies in vertex programs (A/B)
  */
 #include "nv2a_dk.h"
