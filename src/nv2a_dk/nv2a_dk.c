@@ -88,13 +88,9 @@
  *   RECOMP_DK_DRAWSYNC=1    every draw waited for alone (=<n>: from n seconds
  *                           in), so a GPU fault names its draw (slow)
  *   RECOMP_DK_NODRAW=1      phase 1 behaviour: draws counted, not drawn
- *   RECOMP_DK_SALTYNX_OVERLAY=0   no SaltyNX overlay writer (default on: fps +
- *                           resolution into SaltyNX's shared page for
- *                           Status Monitor Overlay; no-op without SaltyNX)
  *   RECOMP_VSH_MUL_ZERO=0   IEEE multiplies in vertex programs (A/B)
  */
 #include "nv2a_dk.h"
-#include "nv2a_dk_saltynx.h"
 #include "nv2a_dk_shaders.h"
 #include "nv2a_dk_pack.h"
 #include "dk_compile.h"
@@ -4283,18 +4279,6 @@ static void present(int show_loading)
     if (s_frames == 1 || s_frames == 60) {
         fprintf(stderr, "  [DK] frame %u presented\n", s_frames);
         log_sync();
-    }
-    /* The SaltyNX overlay writer: Status Monitor Overlay / Horizon OC
-     * Monitor read fps + resolution from SaltyNX's shared page, and
-     * SaltyNX plugins never load into a homebrew title, so the host
-     * writes the blocks itself. No-op without SaltyNX; the corner
-     * counter above is untouched. s_last is still this frame's surface
-     * here (frame_begin() has not run): its physical size is the
-     * render resolution, s_fb_w/s_fb_h the presented viewport. */
-    {
-        DkSurf *rs = s_last;
-        dk_saltynx_present(rs ? rs->pw : s_fb_w, rs ? rs->ph : s_fb_h,
-                           s_fb_w, s_fb_h);
     }
     /* The draw-log latch reads the just-finished frame here, before
      * frame_begin() resets s_draws_at_begin: s_draws - s_draws_at_begin

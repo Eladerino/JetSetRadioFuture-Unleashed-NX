@@ -588,7 +588,6 @@ static const struct { const char *name, *var; int presence; } k_opts[] = {
     { "show_fps",     "RECOMP_DK_FPS",       0 },
     { "show_fps_ms",  "RECOMP_DK_FPS_MS",    0 },
     { "show_fps_drw", "RECOMP_DK_FPS_DRW",   0 },
-    { "saltynx_overlay", "RECOMP_DK_SALTY" "NX_OVERLAY", 0 },
 #else
     { "show_fps",     "RECOMP_SHOW_FPS",     0 },
 #endif
