@@ -107,11 +107,9 @@ from your own copy of the game.
   replaces `options.txt` with the fresh release defaults, so
   upgrade by copying the `.nro` only, or keep your `options.txt`
   aside first. It
-  covers the picture (the widescreen setting: STRETCH, the shipped
-  default, fills the screen with the 4:3 picture stretched to fit;
-  4:3 keeps the picture at its own shape with bars down the sides;
-  TRUE WIDE widens the camera's view to fill the screen instead,
-  the title screen staying 4:3), internal
+  covers the picture (the widescreen setting: on by default, the
+  4:3 image stretched to fill the screen, title and menus included;
+  off, the picture stays 4:3 with bars down the sides), internal
   resolution (1x to 4x), anisotropic filtering,
   the frame rate cap, the post-processing defaults, the shader cache, the run log (off by default;
   `log=1` writes one), and `fast_gpu`, the asynchronous

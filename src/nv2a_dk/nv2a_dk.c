@@ -121,12 +121,6 @@
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
-/* The widescreen mode (nv2a_host_api_dk.c): present() reads the latched
- * three-way state, so the fill and the un-squeeze never both apply. */
-extern int nv2a_widescreen(void);
-extern int nv2a_wide_stretch(void);
-extern int nv2a_wide_scene(void);
-
 /* ── The device, the queue, command memory ─────────────────────────── */
 
 #define DK_FRAMES        3              /* frames the CPU may run ahead */
@@ -464,54 +458,6 @@ static void flush_if_low(void)
 static uint32_t s_cap_period = ~0u, s_caps, s_cap_draws;
 static int      s_cap;
 
-/* RECOMP_DK_DRAW_LOG=<n> [RECOMP_DK_DRAW_LOG_SEC=<s>]: the per-draw log
- * (draw_log, WIDE5 step 1). Latched once, like the GL draw_log_latch:
- * when a frame just presented held >= n draws (and the run is >= s
- * seconds old), the next 6 frames log one [DRAW] line per draw, on the
- * renderer thread only. Unset: off. A per-draw fprintf at full rate is
- * not shippable, so the window is 6 frames and the first 300 draws of
- * each, in the [CAP] mechanism's spirit. */
-static long     s_dl_want = -2;         /* RECOMP_DK_DRAW_LOG, latched once */
-static double   s_dl_sec;               /* RECOMP_DK_DRAW_LOG_SEC, latched once */
-static uint64_t s_dl_t0;                /* first latch evaluation (ticks) */
-static long     s_dl_frame = -1;        /* first logged frame (s_frames), -1 unlatch */
-
-static int draw_log_on(void)
-{
-    return s_dl_frame >= 0 && (long)s_frames >= s_dl_frame
-        && (long)s_frames < s_dl_frame + 6;
-}
-
-static void draw_log_latch(void)
-{
-    uint64_t now;
-    if (s_dl_want == -2) {
-        const char *e = getenv("RECOMP_DK_DRAW_LOG");
-        const char *s = getenv("RECOMP_DK_DRAW_LOG_SEC");
-        s_dl_want = e ? atol(e) : -1;
-        s_dl_sec = s ? atof(s) : 0.0;
-        if (s_dl_want >= 0)
-            fprintf(stderr, "  [DK] RECOMP_DK_DRAW_LOG=%ld: logging the next frame"
-                            " with >= %ld draws, 6 frames%s\n", s_dl_want, s_dl_want,
-                    s_dl_sec > 0.0 ? " (delayed)" : "");
-    }
-    if (s_dl_want < 0 || s_dl_frame >= 0)
-        return;
-    now = armGetSystemTick();
-    if (!s_dl_t0)
-        s_dl_t0 = now;
-    if ((long)(s_draws - s_draws_at_begin) >= s_dl_want
-        && (s_dl_sec <= 0.0
-            || (double)(now - s_dl_t0) / (double)armGetSystemTickFreq() >= s_dl_sec)) {
-        s_dl_frame = (long)s_frames;
-        fprintf(stderr, "  [DRAW] latch: frame %u held %u draws (>= %ld);"
-                        " logging frames %ld..%ld\n",
-                s_frames, s_draws - s_draws_at_begin, s_dl_want,
-                s_dl_frame, s_dl_frame + 5);
-        log_sync();
-    }
-}
-
 /* GPU time per render target: a timestamp each time the target changes
  * (bind_targets), in the timestamp block after the frame ones, so a frame
  * whose GPU time is over RECOMP_DK_GPU_SLOW_MS (default 16; 0 = off) gets a
@@ -764,7 +710,6 @@ static UboVsDraw s_sh_vsd;
 static UboFsDraw s_sh_fsd;
 static uint32_t  s_prog_gen_pushed, s_const_gen_pushed, s_prog_versions;
 static uint32_t  s_prog_lo, s_prog_hi, s_prog_writes_c;
-static uint32_t  s_prog_inputs;         /* the program's inputs-read mask (0: none) */
 /* The pack's shaders for the current program and combiners (NULL: the
  * ubershader), and what is bound. */
 static const DkShader *s_vs_spec, *s_fs_spec, *s_cur_vs, *s_cur_fs;
@@ -2169,7 +2114,7 @@ static void rescale_all(void)
 /* ── Textures ──────────────────────────────────────────────────────── */
 
 typedef struct {
-    uint32_t va, color, w, h, pitch, hash, content, used, checked;
+    uint32_t va, color, w, h, pitch, hash, used, checked;
     uint32_t levels;                    /* mip levels in the image */
     uint32_t bytes;                     /* guest bytes it was made from, from va */
     uint32_t desc;                      /* image descriptor */
@@ -2260,69 +2205,6 @@ static uint32_t bytes_hash(uint32_t va, uint32_t bytes)
     }
     memcpy(&i, mem + bytes - 4, 4);
     return (h ^ i) * 16777619u;
-}
-
-/* A 64-bit hash of n bytes, four lanes wide (xxHash64's round): a few GB/s,
- * which is what makes checking the source of every kept draw affordable.
- * The GL renderer's vc_hash (nv2a_gl.c), non-aarch64 variant, ported
- * verbatim so the value is deterministic across platforms: the GL build's
- * aarch64 path folds the bytes through the CRC32 instructions instead, and
- * the two hashes never have to agree with each other. The NV2A_HASH_WIDE
- * branch (a wider hash past NV2A_HASH_MIN bytes, nv2a_hash.h) is not
- * ported: the plain round is the specified one, and the value must be the
- * same for a texture of any size. Seed in, 64-bit value out, chaining
- * through the seed, so one row's hash seeds the next. */
-static uint64_t vc_rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-
-static uint64_t vc_hash(const void *data, size_t n, uint64_t seed)
-{
-    const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full,
-                   P3 = 0x165667B19E3779F9ull;
-    const uint8_t *p = (const uint8_t *)data;
-    uint64_t a = seed + P1 + P2, b = seed + P2, c = seed, d = seed - P1, h, w;
-    size_t len = n;
-    while (n >= 32) {
-        uint64_t w0, w1, w2, w3;
-        memcpy(&w0, p, 8); memcpy(&w1, p + 8, 8);
-        memcpy(&w2, p + 16, 8); memcpy(&w3, p + 24, 8);
-        a = vc_rotl64(a + w0 * P2, 31) * P1;
-        b = vc_rotl64(b + w1 * P2, 31) * P1;
-        c = vc_rotl64(c + w2 * P2, 31) * P1;
-        d = vc_rotl64(d + w3 * P2, 31) * P1;
-        p += 32; n -= 32;
-    }
-    h = vc_rotl64(a, 1) + vc_rotl64(b, 7) + vc_rotl64(c, 12) + vc_rotl64(d, 18)
-      + (uint64_t)len;
-    while (n >= 8) {
-        memcpy(&w, p, 8);
-        h ^= vc_rotl64(w * P2, 31) * P1;
-        h = vc_rotl64(h, 27) * P1 + P3;
-        p += 8; n -= 8;
-    }
-    while (n) { h ^= (uint64_t)(*p++) * P3; h = vc_rotl64(h, 11) * P1; n--; }
-    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
-    return h;
-}
-
-/* Every byte a texture's decode reads -- row by row at the pitch for a
- * linear one -- hashed as the vertex cache hashes its sources (GL
- * nv2a_gl.c tex_content). Unlike DkTex.hash (a ~250-word sample), this
- * covers the whole level-0 guest image, so it identifies a sheet: the
- * HUD sheet's content hash is the key step 3's classifier will test.
- * Guest bytes, not decoded RGBA, so the value does not depend on the
- * decoder; for DXT the bytes are the compressed blocks. Seeded with the
- * format code; folded at the end. Level 0 only: the mip chain is not
- * hashed, as in GL. */
-static uint32_t tex_content(uint32_t color, uint32_t height, uint32_t pitch,
-                            const uint8_t *src, uint32_t bytes)
-{
-    int lin = tex_size_from_format(color) == 0;
-    uint32_t rows = lin ? height : 1, row = bytes / rows, i;
-    uint64_t h = color;
-    if (!(lin && pitch)) pitch = row;
-    for (i = 0; i < rows; i++)
-        h = vc_hash(src + (size_t)i * pitch, row, h);
-    return (uint32_t)(h ^ (h >> 32));
 }
 
 static uint32_t tex_bytes(uint32_t color, uint32_t w, uint32_t h, uint32_t pitch)
@@ -2532,9 +2414,6 @@ static void tex_upload(DkTex *t, const void *src, uint32_t bytes, uint32_t row, 
  * which only errs towards "may be 0". */
 static uint8_t s_tex_amin;              /* the texture tex_get last returned */
 static uint8_t s_stage_amin[4];         /* each bound stage's (bind_stage) */
-static uint32_t s_tex_content;          /* the texture tex_get last returned */
-static uint32_t s_stage_content[4];     /* each bound stage's (bind_stage) */
-static uint32_t s_stage_rt[4];          /* the stage samples a render target */
 
 static uint8_t amin_class(uint32_t a)   /* 0..255 */
 {
@@ -2601,7 +2480,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
     Nv2aTexture nt;
 
     s_tex_amin = 0;
-    s_tex_content = 0;
 
     for (i = s_tex_head[tex_bucket(va, color, w, h)]; i; i = s_tex_next[i - 1]) {
         DkTex *c = &s_tex[i - 1];
@@ -2622,7 +2500,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
         if (t->checked == s_frames) {
             t->used = s_frames;
             s_tex_amin = t->amin;
-            s_tex_content = t->content;
             return t->desc;
         }
         /* Not a paletted one: a palette animates on its own. */
@@ -2632,7 +2509,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
             t->used = s_frames;
             s_st.checks_skipped++;
             s_tex_amin = t->amin;
-            s_tex_content = t->content;
             return t->desc;
         }
     }
@@ -2653,7 +2529,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
         if (t->same < TEX_SETTLED)
             t->same++;
         s_tex_amin = t->amin;
-        s_tex_content = t->content;
         return t->desc;
     }
     if (t) {
@@ -2678,21 +2553,10 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
     t->va = va; t->color = color; t->w = w; t->h = h; t->pitch = pitch;
     t->levels = levels; t->bytes = bytes;
     t->hash = hash; t->used = t->checked = s_frames;
-    /* The content hash (tex_content): once per upload, at creation --
-     * never on the re-check path above, where only the sampled hash runs.
-     * Level 0's guest bytes: the compressed blocks for DXT, the swizzled
-     * bytes for a swizzled format, pitch * height for a linear one. (A
-     * paletted texture's palette is not folded in: the sampled hash
-     * already drops the entry when the palette changes.) */
-    t->content = tex_content(color, h, pitch, mem + va,
-                             tex_is_dxt(color) ? tex_bytes(color, w, h, 0)
-                             : tex_size_from_format(color) ? level_bytes(color, w, h, 0)
-                             : pitch ? pitch * h : w * h * 4u);
     s_tex_made++;
     if (s_trace)
-        fprintf(stderr, "  [DK] texture 0x%08X format 0x%02X %ux%u pitch %u, %u levels,"
-                        " content %08X\n",
-                va, color, w, h, pitch, levels, t->content);
+        fprintf(stderr, "  [DK] texture 0x%08X format 0x%02X %ux%u pitch %u, %u levels\n",
+                va, color, w, h, pitch, levels);
 
     if (color == 0x0C || color == 0x0E || color == 0x0F) {
         /* DXT: the GPU samples it as it is (BC1/2/3), no decode. */
@@ -2762,7 +2626,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
             if (s_trace)
                 fprintf(stderr, "  [DK] texture 0x%08X format 0x%02X not decodable\n", va, color);
             t->desc = DESC_DUMMY;
-            t->content = 0;             /* the stand-in has no content */
             t->off = t->size = 0;
             t->live = 1;
             tex_index_add(t);
@@ -2775,7 +2638,6 @@ static uint32_t tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uin
     t->live = 1;
     tex_index_add(t);
     s_tex_amin = t->amin;
-    s_tex_content = t->content;
     return t->desc;
 }
 
@@ -2874,49 +2736,6 @@ static void rt_scale(uint32_t w, uint32_t h, const DkSurf *s, float scale[2])
 
 static int s_rt_barrier;                /* a sampled surface was drawn into */
 
-/* The HUD sheet, by content (GL nv2a_gl.c wide_hud_sheet): a 256x256 DXT3
- * texture whose tex_content is WIDE_HUD_SHEET. The GL value 0x35732389 is
- * a GL tex_content value -- the DK value for the same sheet is verified
- * empirically in the capture flight; until then the constant is the GL
- * one, and RECOMP_WIDE_HUD_SHEET replaces it: a hex content hash, or
- * @<hexaddr> for address mode (the sheet at that guest address, whatever
- * its content). Latched once. The first 8 distinct 256x256 DXT3
- * candidates are logged once each, hits and misses alike, so a run's
- * [WIDEHUD] lines are the sheet census the capture flight reads. */
-#ifndef WIDE_HUD_SHEET
-#define WIDE_HUD_SHEET 0x35732389u
-#endif
-static int      wide_hud_sheet_mode = -1;   /* -1 unread, 0 hash, 1 address */
-static uint32_t wide_hud_sheet_want;
-
-static int wide_hud_sheet(uint32_t va, uint32_t w, uint32_t h, uint32_t color,
-                          uint32_t content)
-{
-    static uint32_t said[8];
-    static int nsaid;
-    uint32_t k;
-    int i, hit;
-    if (w != 256 || h != 256 || color != 0x0E)
-        return 0;
-    if (wide_hud_sheet_mode < 0) {
-        const char *v = getenv("RECOMP_WIDE_HUD_SHEET");
-        wide_hud_sheet_mode = (v && v[0] == '@') ? 1 : 0;
-        wide_hud_sheet_want = v ? (uint32_t)strtoul(v + wide_hud_sheet_mode, NULL, 16)
-                                : WIDE_HUD_SHEET;
-    }
-    hit = wide_hud_sheet_mode ? va == wide_hud_sheet_want
-                              : (content != 0 && content == wide_hud_sheet_want);
-    k = va ^ content;
-    for (i = 0; i < nsaid && said[i] != k; i++)
-        ;
-    if (i == nsaid && nsaid < 8) {
-        said[nsaid++] = k;
-        fprintf(stderr, "  [WIDEHUD] 256x256 DXT3 at %08X, content %08X: %s\n",
-                va, content, hit ? "the HUD's sheet" : "not the HUD's");
-    }
-    return hit;
-}
-
 /* Stage i's texture handle and texcoord scale, from the method shadow. */
 static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
 {
@@ -2930,8 +2749,6 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
 
     scale[0] = scale[1] = 1.0f;
     s_stage_amin[i] = 2;                /* the stand-in is (0, 0, 0, 1) */
-    s_stage_content[i] = 0;
-    s_stage_rt[i] = 0;
     if (!(control0 & 0x40000000u) || !regs[base] || !b->tex_va[i])
         return dkMakeTextureHandle(DESC_DUMMY, 0);
     va = b->tex_va[i];
@@ -2980,17 +2797,10 @@ static DkResHandle bind_stage(const Nv2aRawBatch *b, int i, float scale[2])
         rt->used = s_frames;
         desc = DESC_SURF0 + (uint32_t)(rt - s_surf);
         s_stage_amin[i] = 0;            /* whatever was drawn there */
-        s_stage_content[i] = 0;         /* no texture: the log prints the VA */
-        s_stage_rt[i] = 1;
     } else {
         desc = tex_get(va, color, w, h, pitch, tex_levels(color, format, w, h, pitch),
                        regs[base + 8], b->pal_va[i]);
         s_stage_amin[i] = desc == DESC_DUMMY ? 2 : s_tex_amin;
-        s_stage_content[i] = desc == DESC_DUMMY ? 0 : s_tex_content;
-        /* Stage 0's sheet census ([WIDEHUD] lines): the HUD test itself
-         * is step 3's; this call only logs the candidates. */
-        if (i == 0 && desc != DESC_DUMMY)
-            wide_hud_sheet(va, w, h, color, s_tex_content);
     }
     /* Clamped to the border colour on an axis: that colour is sampled too. */
     {
@@ -3623,12 +3433,9 @@ static void dk_menu_apply_pending(void)
 int dk_ui_fb_w(void) { return (int)s_fb_w; }
 int dk_ui_fb_h(void) { return (int)s_fb_h; }
 
-/* Widescreen: three modes in present() (see below), all through the
- * host API's latched state (nv2a_host_api_dk.c). 4:3 letterboxes; stretch
- * fills the screen with the untouched 4:3 picture; true wide un-squeezes
- * the frame the guest widened. The un-squeeze keys off nv2a_wide_scene()
- * -- widescreen on, stretch off, and the scene one the game side widened --
- * so the title screen, which the guest keeps 4:3, stays pillarboxed. */
+/* Widescreen fill: the presenter fills the screen with the picture
+ * while widescreen is on (see present()); the mode's state lives in
+ * the host API (nv2a_host_api_dk.c) since the stretch merge. */
 
 /* ── Post-processing (build J): the CRT FILTER and VIGNETTE rows ──
  * Two stepped looks on the Graphics page, applied by a final pass in
@@ -4042,17 +3849,6 @@ static void present(int show_loading)
         DkImageRect src = { 0, 0, 0, s->pw, s->ph, 1 }, dst;
         float lw = (float)s->w / (float)s->aa_sx, lh = (float)s->h / (float)s->aa_sy;
         float scale, fw = (float)s_fb_w, fh = (float)s_fb_h;
-#if defined(XBOXRECOMP_DK_MENU)
-        /* True wide: the guest widened the camera, so the 640x480 frame
-         * holds the wide view squeezed -- un-squeeze it to 16:9 before
-         * the letterbox math, so the picture fills the screen at its
-         * widened shape. Keyed off the latched wide scene, never off
-         * xbox_video_widescreen(), so the fill below and the un-squeeze
-         * never both apply, and a scene the guest kept 4:3 (the title)
-         * is letterboxed, not un-squeezed. */
-        if (nv2a_wide_scene() && lw < lh * 1.5f)
-            lw = lh * 16.0f / 9.0f;
-#endif
         scale = fw / lw < fh / lh ? fw / lw : fh / lh;
         dst.width = (uint32_t)(lw * scale + 0.5f);
         dst.height = (uint32_t)(lh * scale + 0.5f);
@@ -4063,7 +3859,7 @@ static void present(int show_loading)
         dst.z = 0;
         dst.depth = 1;
 #if defined(XBOXRECOMP_DK_MENU)
-        if (xbox_video_widescreen() && nv2a_wide_stretch()) {  /* stretch: fill the screen, no letterbox */
+        if (xbox_video_widescreen()) {  /* widescreen: fill the screen, no letterbox */
             dst.width = s_fb_w; dst.height = s_fb_h; dst.x = 0; dst.y = 0;
         }
 #endif
@@ -4195,10 +3991,6 @@ static void present(int show_loading)
         fprintf(stderr, "  [DK] frame %u presented\n", s_frames);
         log_sync();
     }
-    /* The draw-log latch reads the just-finished frame here, before
-     * frame_begin() resets s_draws_at_begin: s_draws - s_draws_at_begin
-     * is still that frame's draw count. */
-    draw_log_latch();
     if (s_frames % SCREEN_POLL == 0) {
         screen_poll();                  /* docked or undocked */
         if (s_up <= 0)
@@ -4298,7 +4090,6 @@ static void vp_push_program(const Nv2aRawBatch *b)
         s_prog_lo = s_prog_hi = 0;
         s_vs_spec = NULL;
         s_vs_key = 0;
-        s_prog_inputs = 0;
         return;
     }
     for (pc = lo; pc < end; pc++) {
@@ -4315,24 +4106,6 @@ static void vp_push_program(const Nv2aRawBatch *b)
     s_prog_lo = lo;
     s_prog_hi = hi;
     s_prog_writes_c = (uint32_t)writes_c;
-    /* The program's inputs-read mask (GL g_pcache[].inputs): for each
-     * decoded slot, each operand whose mux reads a vertex input (mux 2)
-     * sets the bit of the input it reads -- vin in y bits 15:12, the
-     * A/B/C muxes in x bits 9:8 / 11:10 / 13:12 (nv2a_vs.glsl's decode
-     * comment). Cached per program version with the key: the decode
-     * already runs here once per version, so the scan is free per draw.
-     * The draw log prints it as in=; step 3's flat test reads it. The
-     * flat pass-through program reads 0x1F9B. */
-    {
-        uint32_t mask = 0, q;
-        for (q = lo; q < hi; q++) {
-            uint32_t vin = (dec[q][1] >> 12) & 15u;
-            if (((dec[q][0] >> 8) & 3u) == 2u) mask |= 1u << vin;
-            if (((dec[q][0] >> 10) & 3u) == 2u) mask |= 1u << vin;
-            if (((dec[q][0] >> 12) & 3u) == 2u) mask |= 1u << vin;
-        }
-        s_prog_inputs = mask;
-    }
     {
         uint64_t key = dk_vs_key(lo, hi - lo, b->vp_program);
         s_vs_key = key;
@@ -4801,69 +4574,6 @@ static DkVtxAttribSize vsize(uint32_t bits, uint32_t n)
     return bits == 32 ? s32[n - 1] : bits == 16 ? s16[n - 1] : s8[n - 1];
 }
 
-/* Attr-0 extents for the draw log (draw_log): measured here, in
- * upload_draw(), from the ring copy -- the renderer's own memory, never
- * guest RAM from the renderer thread -- and read by the [DRAW] line after
- * upload_draw returns. Raw attr-0 positions (pre-program): for
- * pre-transformed draws attr 0 IS the screen position; for vertex-program
- * draws it is the documented approximation of the output extent, logged
- * raw so the capture flight can validate the side decision. Only while
- * the draw log is latched, so the scan costs nothing otherwise. */
-static float s_dl_box[6];                /* xlo xhi ylo yhi zlo zhi */
-static int   s_dl_box_ok;
-
-static void draw_log_extents(const Nv2aRawBatch *b, const uint8_t *dst,
-                             uint32_t pack_at, uint32_t np, const uint32_t *slot,
-                             const VRun *run, const int *of_run)
-{
-    uint32_t nv = b->vertex_count, v, sz;
-    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
-    const uint8_t *base;
-    uint32_t stride;
-    s_dl_box_ok = 0;
-    if (!nv)
-        return;
-    if (!(b->attr_present & 1u)) {
-        /* No array: every vertex reads the constant attribute. */
-        s_dl_box[0] = s_dl_box[1] = b->attr_const[0][0];
-        s_dl_box[2] = s_dl_box[3] = b->attr_const[0][1];
-        s_dl_box[4] = s_dl_box[5] = b->attr_const[0][2];
-        s_dl_box_ok = 1;
-        return;
-    }
-    if (b->attr_direct & 1u) {
-        if (b->direct[0].type != 2 || !b->direct[0].ptr)
-            return;                     /* short/unorm positions: not read here */
-        base = dst + run[of_run[0]].at + (uint32_t)(b->direct[0].ptr - run[of_run[0]].lo);
-        stride = b->direct[0].stride;
-        sz = b->direct[0].size;
-    } else {
-        uint32_t k;
-        for (k = 0; k < np && slot[k] != 0; k++)
-            ;
-        if (k >= np)
-            return;
-        base = dst + pack_at + (size_t)k * 16;
-        stride = np * 16;
-        sz = 4;
-    }
-    if (sz < 1) sz = 1;
-    if (sz > 4) sz = 4;
-    for (v = 0; v < nv; v++) {
-        const float *f = (const float *)(base + (size_t)v * stride);
-        float p[3] = { f[0], sz > 1 ? f[1] : 0.0f, sz > 2 ? f[2] : 0.0f };
-        int c;
-        for (c = 0; c < 3; c++) {
-            if (p[c] < lo[c]) lo[c] = p[c];
-            if (p[c] > hi[c]) hi[c] = p[c];
-        }
-    }
-    s_dl_box[0] = lo[0]; s_dl_box[1] = hi[0];
-    s_dl_box[2] = lo[1]; s_dl_box[3] = hi[1];
-    s_dl_box[4] = lo[2]; s_dl_box[5] = hi[2];
-    s_dl_box_ok = 1;
-}
-
 /* Vertex and index data for one draw, in one data allocation, and the
  * attribute/buffer state that reads it. Returns the index count, 0 to skip. */
 static uint32_t upload_draw(const Nv2aRawBatch *b, DkIdxFormat *ifmt)
@@ -4962,8 +4672,6 @@ static uint32_t upload_draw(const Nv2aRawBatch *b, DkIdxFormat *ifmt)
         }
     }
     s_st.t_copy += armGetSystemTick() - t_copy0;
-    if (draw_log_on())
-        draw_log_extents(b, dst, pack_at, np, slot, run, of_run);
 
     /* One buffer binding per attribute, so a big stride or offset never
      * meets the attribute state's 14-bit offset. */
@@ -5287,63 +4995,6 @@ static void cap_draw(const Nv2aRawBatch *b, const uint32_t *r, const DkSurf *s,
         b->attr_const[3][3]);
     fprintf(stderr, "%s\n", line);
 #undef CAP
-}
-
-/* One [DRAW] line per draw in the latched window (RECOMP_DK_DRAW_LOG),
- * GL-style, plus a second line for flat draws. What the capture flight
- * reads: each draw's path (xf, the program-inputs mask in=), its sheets
- * (stage 0/1 content hashes, or the sampled surface's VA), its clip, and
- * its raw attr-0 extents (box=). The classification tags (| FLAT,
- * HUD-RIGHT, ...) are step 3's, not this log's: nothing is classified
- * here, and the 2D ndc line carries no verdict -- it is the raw
- * measurement step 3 will judge by. Runs after upload_draw, a few lines
- * below cap_draw's call site, because box= is measured from the ring
- * copy upload_draw just made. Renderer thread only. (It takes only the
- * batch and the shadow: the combiner key and shaders cap_draw prints
- * are not part of this line, and they are scoped to the block above.) */
-static void draw_log(const Nv2aRawBatch *b, const uint32_t *r)
-{
-    char line[512];
-    int at = 0, i;
-    uint32_t dif = s_draws - s_draws_at_begin;
-    if (dif >= 300)
-        return;
-#define DL(...) do { if (at < (int)sizeof line) \
-        at += snprintf(line + at, sizeof line - (size_t)at, __VA_ARGS__); } while (0)
-    DL("[DRAW] f%u %4u verts=%u prim=%u xf=%u prog=%016llX",
-       s_frames, dif, b->vertex_count, b->prim, b->xform,
-       (unsigned long long)(b->xform == 2 ? s_vs_key : 0ull));
-    for (i = 0; i < 2; i++) {
-        uint32_t base = (0x1B00u + (uint32_t)i * 0x40u) / 4;
-        if (!(r[base + 3] & 0x40000000u) || !b->tex_va[i])
-            DL(" tex%d=-", i);
-        else if (s_stage_rt[i])
-            DL(" tex%d=0x%08X(rt)", i, b->tex_va[i]);
-        else
-            DL(" tex%d=%08X", i, s_stage_content[i]);
-    }
-    DL(" clip=%ux%u", b->surface.width, b->surface.height);
-    if (b->xform == 2)
-        DL(" in=%04X", s_prog_inputs);
-    else
-        DL(" in=----");
-    if (s_dl_box_ok)
-        DL(" box=%.3f..%.3f,%.3f..%.3f", s_dl_box[0], s_dl_box[1], s_dl_box[2], s_dl_box[3]);
-    else
-        DL(" box=----");
-    fprintf(stderr, "%s\n", line);
-    /* Second line, flat draws only: the NDC extents. A draw is flat by
-     * construction when pre-transformed (xf 0), or when its program is
-     * the pass-through one (in 0x1F9B). NDC through the viewport the
-     * shader maps with: x = x*2/clip_w - 1, y = 1 - y*2/clip_h. */
-    if ((b->xform == 0 || (b->xform == 2 && s_prog_inputs == 0x1F9B)) && s_dl_box_ok) {
-        float cw = (float)b->surface.width, ch = (float)b->surface.height;
-        fprintf(stderr, "[DRAW] f%u %4u   2D ndc x[%.2f..%.2f] y[%.2f..%.2f]\n",
-                s_frames, dif,
-                s_dl_box[0] * 2.0f / cw - 1.0f, s_dl_box[1] * 2.0f / cw - 1.0f,
-                1.0f - s_dl_box[3] * 2.0f / ch, 1.0f - s_dl_box[2] * 2.0f / ch);
-    }
-#undef DL
 }
 
 /* RECOMP_DK_DRAWSYNC=1 (=<n>: from n seconds after the renderer starts):
@@ -5904,12 +5555,6 @@ static void dk_draw_raw_body(const Nv2aRawBatch *b)
     n = upload_draw(b, &ifmt);
     if (!n || s_up <= 0)
         return;
-    /* The draw log runs here, after upload_draw: box= is measured from
-     * the ring copy it just made, and s_draws has not been bumped for
-     * this draw yet, so s_draws - s_draws_at_begin is its 0-based index
-     * in the frame. */
-    if (draw_log_on())
-        draw_log(b, r);
     dkCmdBufDrawIndexed(s_cmd, (DkPrimitive)(b->prim - 1), n, 1, 0, 0, 0);
     s->written = 1;
     s_draws++;

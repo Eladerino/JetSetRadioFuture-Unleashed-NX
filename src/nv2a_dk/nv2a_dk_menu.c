@@ -63,8 +63,6 @@ extern int  xbox_now_playing_poll(char *artist, size_t an, char *title, size_t t
 extern const char *recomp_version(void);
 extern int  nv2a_widescreen(void);
 extern void nv2a_set_widescreen(int on);
-extern int  nv2a_wide_stretch(void);
-extern void nv2a_set_wide_stretch(int on);
 
 /* ── The settings file and options.txt ───────────────────────────────
  * Faithful copies of the GL menu's three helpers (sdl_cfg_get/set and
@@ -157,7 +155,6 @@ static void options_set(const char *key, const char *val)
     if (strcmp(key, "JSRF_WIDE_STRETCH")) {
         file_set(path, "JSRF_WIDE_STRETCH", "", 1);
         file_set(path, "widescreen", nv2a_widescreen() ? "1" : "0", 0);
-        file_set(path, "stretch", nv2a_wide_stretch() ? "1" : "0", 0);
     }
 }
 
@@ -657,16 +654,10 @@ static const DkRow k_display_rows[] = {
 };
 
 /* Graphics */
-static const char *k_wide_choices[] = { "4:3", "STRETCH", "TRUE WIDE" };
-static int  wide_get(intptr_t a)
-{ (void)a; return nv2a_widescreen() ? (nv2a_wide_stretch() ? 1 : 2) : 0; }
-static void wide_set(intptr_t a, int i)
-{ int on = i != 0, stretch = i == 1;
-  (void)a;
-  nv2a_set_widescreen(on); nv2a_set_wide_stretch(stretch);
-  setenv("RECOMP_WIDESCREEN", on ? "1" : "0", 1);
+static int  wide_get(intptr_t a) { (void)a; return nv2a_widescreen(); }
+static void wide_set(intptr_t a, int on)
+{ (void)a; nv2a_set_widescreen(on); setenv("RECOMP_WIDESCREEN", on ? "1" : "0", 1);
   cfg_set("widescreen", on); options_set_int("widescreen", on);
-  cfg_set("stretch", stretch); options_set_int("stretch", stretch);
   /* A pre-merge stretch line reads as widescreen on at the next
    * start; a widescreen choice made here must retire it, or the
    * choice (off, especially) would be overridden by the migration. */
@@ -696,7 +687,7 @@ static void aniso_set(intptr_t a, int i)
 { (void)a; s_aniso_choice = i; setenv("RECOMP_DK_ANISO", k_aniso_values[i], 1); options_set("RECOMP_DK_ANISO", k_aniso_values[i]); }
 static const DkRow k_graphics_rows[] = {
     SECTION("PICTURE"),
-    CHOICE("WIDESCREEN", "4:3 shows the game's picture at its own shape, with black bars at the sides. STRETCH fills the whole screen with the 4:3 picture stretched to fit. TRUE WIDE widens the camera instead, so the scene shows more at the sides with nothing stretched; the title screen stays 4:3. Applies at once; kept in the settings file and options.txt.", wide_get, wide_set, k_wide_choices),
+    CHECK("WIDESCREEN", "Fill the whole screen with the game's 4:3 picture, stretched to fit. Off shows the picture at its own shape, with black bars at the sides. Applies at once; kept in the settings file and options.txt.", wide_get, wide_set),
     CHOICE("TEXTURE ANISOTROPY (RESTART)", "Sharper textures at glancing angles, up to the chosen level. The renderer's samplers are built with it, so it applies from the next start. Kept in options.txt. Your options.txt aniso choice is honoured until you change this.", aniso_get, aniso_set, k_aniso_choices),
     SECTION("POST-PROCESSING"),
     CHOICE("CRT FILTER", "The texture of a CRT television over the picture: fine dark lines between the picture's rows and the colour grille a tube's mask makes, stronger towards MAX. Applies at once; kept in options.txt.", postcrt_get, postcrt_set, k_post_choices),
@@ -1938,7 +1929,7 @@ static void reset_apply(void)
     fpsms_set(0, 0);        /* show_fps_ms=0 */
     fpsdrw_set(0, 0);       /* show_fps_drw=0 */
     /* Graphics */
-    wide_set(0, 1);         /* STRETCH: widescreen=1, stretch=1, the shipped file's filled screen */
+    wide_set(0, 1);         /* widescreen=1: the shipped file's filled screen */
     aniso_set(0, 2);        /* 4X: the shipped aniso=4 */
     postcrt_set(0, 0);       /* post-processing off: the shipped defaults */
     postvig_set(0, 0);
