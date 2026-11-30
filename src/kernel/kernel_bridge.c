@@ -48,6 +48,16 @@
 #include <time.h>     /* clock_gettime, nanosleep: FLIPQ module + vblank grid */
 void xbox_guest_lock_acquire(void);
 void xbox_guest_lock_release(void);
+/* Host-thread reap counters + reap pass (win32_compat.c). Declared here
+ * rather than included: this TU never includes win32_compat.h (its
+ * CreateThread/CloseHandle calls already rely on the same arrangement). */
+void w32_thread_counters(unsigned long *started, unsigned long *reaped,
+                         unsigned long *pending, unsigned long *dropped,
+                         unsigned long *failed);
+void w32_reap_done_now(void);
+/* Guest caller of this thread's current kernel call (defined beside
+ * KThreadState, below); the signal stamp reads it through this. */
+static uint32_t gcs_caller(void);
 static void kernel_freeze_watch(void); /* see the bottom of this file */
 
 #ifndef MAXIMUM_WAIT_OBJECTS
@@ -1638,6 +1648,60 @@ static int disp_is_handle(uint32_t token)
     return (token & 0xFF000000u) == BRIDGE_HANDLE_TAG
         || token == 0xFFFFFFFEu || token == 0xFFFFFFFFu;
 }
+
+/* Per-object signal history (Shadow-nx steal item 8, wait-monitor gap).
+ *
+ * Mechanism re-implemented from the description in the Shadow-nx steal
+ * notes; no Shadow code copied, JSRF is MIT. JSRF's wait monitor already
+ * dumps what each thread waits on, but a wait that is never satisfied
+ * reads the same as one whose signaller fired at the wrong object: the
+ * dump never recorded who last signalled an object, when, or how often.
+ * So every dispatcher signal stamps a small fixed table beside g_gcs:
+ * per object VA, a count and the last four signals (time, signalling
+ * thread, that thread's guest caller at signal time). No allocation on
+ * the signal path; 32 objects, round-robin victim when full. The stamp
+ * runs under g_disp_lock, which every signal site already holds -- the
+ * helper's _locked name says so. The [THREADS] report prints the history
+ * for a stuck wait's object. */
+#define DISP_SIG_SLOTS 32
+#define DISP_SIG_HIST 4
+typedef struct {
+    uint32_t obj;
+    unsigned long count;
+    int next;   /* ring index into last[] */
+    struct {
+        long long ms;              /* GetTickCount64 at signal time */
+        unsigned long long tid;    /* signalling thread */
+        uint32_t caller;           /* its guest caller at signal time */
+    } last[DISP_SIG_HIST];
+} DispSigHist;
+static DispSigHist g_disp_sig[DISP_SIG_SLOTS];
+static int g_disp_sig_victim;
+
+static void disp_note_signal_locked(uint32_t va)
+{
+    DispSigHist *h = NULL;
+    int i;
+    for (i = 0; i < DISP_SIG_SLOTS; i++)
+        if (g_disp_sig[i].obj == va) { h = &g_disp_sig[i]; break; }
+    if (!h) {
+        for (i = 0; i < DISP_SIG_SLOTS; i++)
+            if (!g_disp_sig[i].obj) { h = &g_disp_sig[i]; break; }
+    }
+    if (!h) {
+        h = &g_disp_sig[g_disp_sig_victim];
+        g_disp_sig_victim = (g_disp_sig_victim + 1) % DISP_SIG_SLOTS;
+        h->count = 0;
+        h->next = 0;
+    }
+    h->obj = va;
+    h->last[h->next].ms = (long long)GetTickCount64();
+    h->last[h->next].tid = (unsigned long long)GetCurrentThreadId();
+    h->last[h->next].caller = gcs_caller();
+    h->next = (h->next + 1) % DISP_SIG_HIST;
+    h->count++;
+}
+
 /* Signal a guest dispatcher object. Returns the previous state. */
 uint32_t xbox_dispatcher_signal(uint32_t va)
 {
@@ -1646,6 +1710,7 @@ uint32_t xbox_dispatcher_signal(uint32_t va)
     EnterCriticalSection(&g_disp_lock);
     prev = DISP_SIGNAL(va);
     DISP_SIGNAL(va) = 1;
+    disp_note_signal_locked(va);
     WakeAllConditionVariable(&g_disp_cv);
     LeaveCriticalSection(&g_disp_lock);
     return prev;
@@ -1719,6 +1784,7 @@ static uint32_t xbox_dispatcher_wait(uint32_t va, const long long *timeout_100ns
                     xbox_nv2a_swm_stats(&raised, &dropped);
                     ff_fired = 1;
                     DISP_SIGNAL(va) = 1;
+                    disp_note_signal_locked(va);
                     WakeAllConditionVariable(&g_disp_cv);
                     fprintf(stderr, "  [FREEZE-FIX] make-space wait on "
                             "0x%08X inside %lld ms with its wake lost: "
@@ -8191,6 +8257,19 @@ typedef struct {
      * knowing which wait. Reset at every dispatch. */
     volatile uint32_t wait_obj;
     volatile uint32_t wait_no_timeout;
+    /* Guest caller chain at the wait site (Shadow-nx steal item 8).
+     * The dispatch already records the direct caller; this holds the
+     * frames above it, scanned from the guest stack at wait entry the
+     * way xbox_guest_backtrace (kernel_rtl.c) and waitlog_grandparent
+     * (below) already scan it: words that land in the title's code
+     * range, bounded by the thread's guest stack top when known and by
+     * the scan length otherwise. Approximate by construction -- a stale
+     * value from an earlier call can look like a frame -- so the dump
+     * prints it as a chain to check, not a proven backtrace. Reset at
+     * every dispatch beside wait_obj. */
+#define KTHREAD_WAIT_CHAIN 5
+    volatile uint32_t wait_chain[KTHREAD_WAIT_CHAIN];
+    volatile int wait_chain_n;
     /* The thread's own mach port, recorded by the thread itself because only
      * it can ask for it. With this, a watchdog on another thread can read
      * this one's program counter -- which is the only way to see a thread
@@ -8207,6 +8286,29 @@ static void kthread_note_wait(uint32_t obj, int no_timeout)
     if (t_kthread) {
         t_kthread->wait_obj = obj;
         t_kthread->wait_no_timeout = no_timeout ? 1u : 0u;
+        /* Guest caller chain at the wait site. The dispatch already took
+         * the direct caller from [g_esp] before popping it, so the frames
+         * above it sit at g_esp+4 and up: scan for words in the title's
+         * code range, as waitlog_grandparent does for the lock helpers.
+         * Bounded by the thread's guest stack top when one is known
+         * (spawned workers) and by the scan length otherwise. */
+        {
+            uint32_t sp = g_esp;
+            uint32_t top = xbox_current_thread_stack_top();
+            int n = 0, i;
+            t_kthread->wait_chain_n = 0;
+            if (sp && g_xbox_code_hi) {
+                for (i = 1; i <= 64 && n < KTHREAD_WAIT_CHAIN; i++) {
+                    uint32_t addr = sp + (uint32_t)i * 4u;
+                    uint32_t word;
+                    if (top && addr >= top) break;
+                    word = BRIDGE_MEM32(addr);
+                    if (word >= g_xbox_code_lo && word < g_xbox_code_hi)
+                        t_kthread->wait_chain[n++] = word;
+                }
+                t_kthread->wait_chain_n = n;
+            }
+        }
     }
 }
 
@@ -8330,6 +8432,17 @@ static void kthread_report(void)
     long long now = (long long)GetTickCount64();
     long i, n = g_kthread_n;
     fprintf(stderr, "  [THREADS] %ld guest threads have called the kernel:\n", n);
+    {   /* Host-thread reap counters: the churn rate that decides whether
+         * the reap matters, printed with every dump so a stall log always
+         * carries it. running = started - reaped - pending. */
+        unsigned long th_started, th_reaped, th_pending, th_dropped, th_failed;
+        w32_thread_counters(&th_started, &th_reaped, &th_pending,
+                            &th_dropped, &th_failed);
+        fprintf(stderr, "  [THREADS] host threads: started=%lu reaped=%lu "
+                "pending=%lu running=%lu dropped=%lu create_failed=%lu\n",
+                th_started, th_reaped, th_pending,
+                th_started - th_reaped - th_pending, th_dropped, th_failed);
+    }
     for (i = 0; i < n && i < KTHREAD_SLOTS; i++) {
         const KThreadState *k = &g_kthreads[i];
         long long age = now - (k->left_ms ? k->left_ms : k->entered_ms);
@@ -8363,6 +8476,44 @@ static void kthread_report(void)
                     g_swm_raised, g_swm_dropped, g_swm_wake_deferred,
                     (unsigned)g_swm_head, (unsigned)g_swm_tail,
                     (int)g_swm_in_flight);
+            /* Per-object signal history: a wait that was never satisfied
+             * reads the same as one whose signaller fired at the wrong
+             * object without this. "Never signalled" is itself the
+             * diagnosis -- the wake never arrived, not the wait. */
+            {
+                int s, j;
+                const DispSigHist *h = NULL;
+                for (s = 0; s < DISP_SIG_SLOTS; s++)
+                    if (g_disp_sig[s].obj == k->wait_obj) { h = &g_disp_sig[s]; break; }
+                if (!h || !h->count)
+                    fprintf(stderr, "       wait object 0x%08X: never "
+                            "signalled since boot\n", k->wait_obj);
+                else {
+                    fprintf(stderr, "       wait object 0x%08X: signalled "
+                            "%lu time(s); last signals (newest first):\n",
+                            k->wait_obj, h->count);
+                    for (j = 0; j < DISP_SIG_HIST && (unsigned long)j < h->count; j++) {
+                        int idx = (h->next - 1 - j + 2 * DISP_SIG_HIST) % DISP_SIG_HIST;
+                        fprintf(stderr, "         - %lld ms ago by tid %llu "
+                                "from 0x%08X\n",
+                                now - h->last[idx].ms,
+                                h->last[idx].tid, h->last[idx].caller);
+                    }
+                }
+            }
+            /* Guest caller chain at the wait site: the direct caller first,
+             * then the frames above it. Approximate by construction (see
+             * KThreadState) -- a stale value can look like a frame. */
+            if (k->wait_chain_n > 0) {
+                int c;
+                fprintf(stderr, "       wait chain: 0x%08X", k->caller);
+                for (c = 0; c < k->wait_chain_n; c++)
+                    fprintf(stderr, " -> 0x%08X", k->wait_chain[c]);
+                fprintf(stderr, "\n");
+            } else {
+                fprintf(stderr, "       wait chain: 0x%08X (no further "
+                        "frames)\n", k->caller);
+            }
         }
         /* The loading-screen shape (issue #2's second log): a thread
          * parked in RtlEnterCriticalSection while the waiters pile up
@@ -8448,6 +8599,7 @@ static void kernel_thunk_dispatch(void)
         k->left_ms = 0;
         k->wait_obj = 0;
         k->wait_no_timeout = 0;
+        k->wait_chain_n = 0;
         k->calls++;
     }
 
@@ -8764,6 +8916,93 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
     g_ordinal_remap_count = count;
 }
 
+#if defined(__SWITCH__)
+/* Boot self-test for the host-thread reap + guest-stack pool (Shadow-nx
+ * steal item 5, re-implemented from the mechanism description; no Shadow
+ * code copied, JSRF is MIT).
+ *
+ * Host half: spawn 64 threads that return at once, wait boundedly for
+ * every one to be accounted for (reaped on a later spawn's reap pass, or
+ * still on the done list), run a final reap pass, and require all 64
+ * reaped with none pending and no create failure. Guest half: drain the
+ * guest-stack pool until AllocThreadStack refuses, free every stack, and
+ * require one more allocation to succeed -- the pool refills. The guest
+ * half runs here, before the game starts, so the pool is empty and the
+ * drain count is the pool's whole size; nothing of the game's is live
+ * yet to confuse it.
+ *
+ * Diagnostic only: a FAILED line changes nothing -- the game still
+ * starts, and the counters in the [THREADS] report are the ongoing
+ * record. If the host half fails, the reap is not working; if the guest
+ * half fails, the pool is not refilling. Either way the flight log is
+ * the evidence, not this line alone. */
+static DWORD WINAPI xbox_selftest_thread(LPVOID param)
+{
+    (void)param;
+    return 0;
+}
+
+static void xbox_thread_selftest(void)
+{
+#define XB_SELFTEST_HOST_THREADS 64
+#define XB_SELFTEST_GUEST_STACKS 16
+    unsigned long started0 = 0, reaped0 = 0, pending0 = 0, dropped0 = 0, failed0 = 0;
+    unsigned long started1 = 0, reaped1 = 0, pending1 = 0, dropped1 = 0, failed1 = 0;
+    unsigned long reaped_delta, failed_delta, dropped_delta;
+    int created = 0, i, nstacks = 0, guest_ok = 0, guest_refill = 0;
+    uint32_t stacks[XB_SELFTEST_GUEST_STACKS];
+    long waits = 0;
+
+    w32_thread_counters(&started0, &reaped0, &pending0, &dropped0, &failed0);
+    for (i = 0; i < XB_SELFTEST_HOST_THREADS; i++) {
+        HANDLE h = CreateThread(NULL, 0, xbox_selftest_thread, NULL, 0, NULL);
+        if (!h) break;
+        created++;
+        CloseHandle(h);   /* drop the caller's ref; the trampoline owns the other */
+    }
+    /* Bounded wait for every spawned thread to finish: each later spawn's
+     * reap pass may already have joined some, the rest sit on the done
+     * list. 5 s is far above a return-at-once thread's lifetime; timing
+     * out here is itself the failure to report. */
+    while (waits < 500) {
+        w32_thread_counters(&started1, &reaped1, &pending1, &dropped1, &failed1);
+        if (reaped1 - reaped0 + pending1 >= (unsigned long)created) break;
+        usleep(10000);
+        waits++;
+    }
+    w32_reap_done_now();
+    w32_thread_counters(&started1, &reaped1, &pending1, &dropped1, &failed1);
+    reaped_delta = reaped1 - reaped0;
+    failed_delta = failed1 - failed0;
+    dropped_delta = dropped1 - dropped0;
+
+    for (i = 0; i < XB_SELFTEST_GUEST_STACKS; i++) {
+        stacks[i] = xbox_AllocThreadStack();
+        if (!stacks[i]) break;
+        nstacks++;
+    }
+    guest_ok = (nstacks > 0);
+    for (i = 0; i < nstacks; i++) xbox_FreeThreadStack(stacks[i]);
+    if (guest_ok) {
+        uint32_t refill = xbox_AllocThreadStack();
+        guest_refill = (refill != 0);
+        if (refill) xbox_FreeThreadStack(refill);
+    }
+
+    fprintf(stderr, "  [THREADS] self-test: host %d/%d threads reaped, "
+            "%lu create failures, %lu dropped; guest stacks %d handed out, "
+            "refill %s: %s\n",
+            (int)reaped_delta, created, failed_delta, dropped_delta,
+            nstacks, guest_refill ? "ok" : "FAILED",
+            (reaped_delta == (unsigned long)created && pending1 == 0
+             && failed_delta == 0 && dropped_delta == 0
+             && guest_ok && guest_refill) ? "PASSED" : "FAILED");
+    fflush(stderr);
+#undef XB_SELFTEST_HOST_THREADS
+#undef XB_SELFTEST_GUEST_STACKS
+}
+#endif /* __SWITCH__ */
+
 void xbox_kernel_bridge_init(void)
 {
     int i;
@@ -8901,6 +9140,12 @@ void xbox_kernel_bridge_init(void)
             resolved, g_thunk_table_count, bridged, unbridged);
     fprintf(stderr, "  Synthetic VA range: 0x%08X-0x%08X\n",
             KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
+
+#if defined(__SWITCH__)
+    /* Boot self-test for the host-thread reap + guest-stack pool. Runs
+     * once, before the game starts; diagnostic only, never fatal. */
+    xbox_thread_selftest();
+#endif
 
 }
 

@@ -98,6 +98,33 @@ if(NOT JSRF_VERSION)
 endif()
 message(STATUS "JSRF Unleashed version: ${JSRF_VERSION}")
 
+# Build stamp for the log's first line (the stamp Shadow-nx's stamp.cmake
+# writes, in JSRF's own terms): the UTC build date/time and the short
+# commit hash, printed at startup beside the version so a submitted log
+# ties to a commit. The date makes every build's stamp unique, so a
+# rebuild of the same commit will not hash-match an earlier NRO -- the
+# stamp string, not the NRO hash, is the identity to compare.
+string(TIMESTAMP JSRF_BUILD_DATE "%Y-%m-%dT%H:%M:%SZ" UTC)
+set(JSRF_BUILD_COMMIT "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+                    WORKING_DIRECTORY "${JSRF_REPO}"
+                    OUTPUT_VARIABLE _jsrf_commit OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET RESULT_VARIABLE _jsrf_commit_rc)
+    if(_jsrf_commit_rc EQUAL 0 AND _jsrf_commit)
+        set(JSRF_BUILD_COMMIT "${_jsrf_commit}")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" status --porcelain --untracked-files=no
+                        WORKING_DIRECTORY "${JSRF_REPO}"
+                        OUTPUT_VARIABLE _jsrf_dirty OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET)
+        if(_jsrf_dirty)
+            string(APPEND JSRF_BUILD_COMMIT "-dirty")
+        endif()
+    endif()
+endif()
+message(STATUS "JSRF build stamp: ${JSRF_BUILD_DATE}, commit ${JSRF_BUILD_COMMIT}")
+
 # Windows (MinGW): the runtime's OpenGL / SDL2 host layers, as on Linux and the
 # Mac, rather than its Direct3D 11 ones -- the title draws through its own D3D
 # and the pushbuffer, which is what nv2a_gl renders everywhere else.
@@ -454,7 +481,9 @@ endif()
         "${CMAKE_CURRENT_SOURCE_DIR}/ios"
         "${JSRF_REPO}/src")
 endif()
-target_compile_definitions(jsrf_recomp PRIVATE JSRF_VERSION="${JSRF_VERSION}")
+target_compile_definitions(jsrf_recomp PRIVATE JSRF_VERSION="${JSRF_VERSION}"
+                           JSRF_BUILD_DATE="${JSRF_BUILD_DATE}"
+                           JSRF_BUILD_COMMIT="${JSRF_BUILD_COMMIT}")
 target_link_libraries(jsrf_recomp PRIVATE xboxrecomp)
 if(JSRF_TP_EL0)
     # Every thread copies the pointer into TPIDR_EL0 as it starts.
