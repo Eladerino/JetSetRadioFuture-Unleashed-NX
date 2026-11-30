@@ -937,7 +937,7 @@ static void core_sampler(void *arg)
     }
 }
 
-/* ---- clock watch + restore (Shadow-nx clock watch, re-implemented) ----
+/* ---- one-time clock check at startup (Shadow-nx clock watch, simplified) ----
  *
  * Shadow-nx watches the three clock rates once a second, re-applies a
  * wanted rate when the system or sys-clk moves it, and restores the
@@ -946,35 +946,27 @@ static void core_sampler(void *arg)
  * was copied (Shadow is GPL-3.0, JSRF is MIT).
  *
  * JSRF's half of it already existed: log_clocks() below reads the rates
- * every 30 s for the stock-clock gate in the flight harness. What was
- * missing was the watch / re-apply / restore half, added here -- and it
- * differs from Shadow in one way that matters: Shadow re-applies a
- * wanted (possibly boosted) rate, while JSRF's wanted rate is stock
- * (1020/384/1331 MHz, or lower values from options.txt), so this loop
- * is a stock-enforcer, not a boost-keeper.
+ * every 30 s for the stock-clock gate in the flight harness. The full
+ * watch / re-apply / restore loop landed as item 4 (commit d082905)
+ * and flew as Boot 8 -- and the flight proved only the start re-apply
+ * matters: it corrected a 307 MHz GPU lottery draw to 384 at start,
+ * then the watcher fired not once more in ~8 min. So the loop is gone
+ * (Nov 30, 2026 simplification): no watcher thread, no dock handling,
+ * no restore on exit. What remains is a one-time check at startup, at
+ * the same early point the old init ran.
  *
- * Default-off, on purpose: JSRF never set clocks before, and a silent
- * re-apply loop would fight sys-clk and could mask a harness
- * misconfiguration (a boosted launch title ID) by hiding it instead
- * of exposing it. clock_watch=1 in options.txt turns it on; the
- * readback logging stays always-on as before. When on, a mismatch is
- * logged once per change (throttled: a new line only when the set of
- * moved domains changes, or 30 s have passed), each re-apply is
- * counted, and the count rides on the log lines so a flight can tell
- * whether the re-apply stuck. On dock change the wanted rates are
- * re-applied; on exit the rates read before any change are restored.
- * A HOME-close never runs exit code, so the restore only covers a
- * clean engine return -- the same limit as the PGO exit dump. */
+ * JSRF's wanted rate is stock (1020/384/1331 MHz, or lower values
+ * from options.txt), so this check is a stock-enforcer, not a
+ * boost-keeper. Default-off, on purpose: JSRF never set clocks
+ * before, and a silent re-apply would fight sys-clk and could mask a
+ * harness misconfiguration (a boosted launch title ID) by hiding it
+ * instead of exposing it. clock_watch=1 in options.txt turns it on;
+ * the readback logging stays always-on as before. */
 
 static const struct { PcvModuleId id; const char *name; u32 stock_mhz; } k_clock_mods[] = {
     { PcvModuleId_CpuBus, "cpu", 1020 }, { PcvModuleId_GPU, "gpu", 384 }, { PcvModuleId_EMC, "mem", 1331 },
 };
 static u32 s_clock_want_mhz[3] = { 1020, 384, 1331 };
-static u32 s_clock_orig_mhz[3] = { 0, 0, 0 };
-static int s_clock_have_orig = 0, s_clock_restored = 0;
-static unsigned s_clock_resets = 0;
-static int s_clock_last_sig = -1;   /* bitmask of domains last logged moved */
-static u64 s_clock_last_log_tick;   /* tick of the last watch log line */
 
 static int clocks_init_ok(void)
 {
@@ -1028,64 +1020,12 @@ static void log_clocks(void)
             mhz[0], mhz[1], mhz[2]);
 }
 
-/* One second, one look: re-apply the wanted rates when anything moved
- * them, and re-apply on a dock change too. Logging is throttled to one
- * line per change of the moved-domain set (or 30 s), while every
- * re-apply is counted, so a fight with sys-clk shows up as a rising
- * reset count, not a flooded log. */
-static void clock_watcher(void *arg)
+/* One-time startup check: read the rates once; if any domain differs
+ * from the wanted rates, apply the wanted rates once and log the
+ * pre-apply rates and how many sets succeeded. If all match, log a
+ * clean pass. No thread, no polling, no dock handling, no restore. */
+static void clock_check_once(void)
 {
-    int last_mode = -1;
-    (void)arg;
-    for (;;) {
-        u32 mhz[3] = { 0, 0, 0 };
-        int sig = 0, i, applied;
-        u64 now;
-        svcSleepThread(1000000000ull);
-        if (clocks_read_mhz(mhz) != 3) continue;
-        for (i = 0; i < 3; i++)
-            if (mhz[i] != s_clock_want_mhz[i]) sig |= 1 << i;
-        {
-            int mode = (int)appletGetOperationMode();
-            if (last_mode < 0) last_mode = mode;
-            else if (mode != last_mode) {
-                last_mode = mode;
-                fprintf(stderr, "[SWITCH] clocks: dock change (%s), re-applying wanted rates\n",
-                        mode == AppletOperationMode_Console ? "docked" : "handheld");
-                sig |= 8;   /* force a re-apply + a log line below */
-            }
-        }
-        if (!sig) continue;
-        applied = clocks_apply_mhz(s_clock_want_mhz);
-        s_clock_resets++;
-        now = armGetSystemTick();
-        if (sig != s_clock_last_sig ||
-            now - s_clock_last_log_tick >= armGetSystemTickFreq() * 30) {
-            s_clock_last_sig = sig;
-            s_clock_last_log_tick = now;
-            fprintf(stderr, "[SWITCH] clocks: re-applied wanted cpu %u MHz, gpu %u MHz, mem %u MHz "
-                    "(reset #%u, %d/3 applied; was cpu %u MHz, gpu %u MHz, mem %u MHz)\n",
-                    s_clock_want_mhz[0], s_clock_want_mhz[1], s_clock_want_mhz[2],
-                    s_clock_resets, applied, mhz[0], mhz[1], mhz[2]);
-        }
-    }
-}
-
-static void clocks_restore(void)
-{
-    int applied;
-    if (!s_clock_have_orig || s_clock_restored) return;
-    s_clock_restored = 1;
-    applied = clocks_apply_mhz(s_clock_orig_mhz);
-    fprintf(stderr, "[SWITCH] clocks: restored originals cpu %u MHz, gpu %u MHz, mem %u MHz "
-            "(%d/3 applied, resets this run: %u)\n",
-            s_clock_orig_mhz[0], s_clock_orig_mhz[1], s_clock_orig_mhz[2],
-            applied, s_clock_resets);
-}
-
-static void clock_watch_init(void)
-{
-    static Thread watcher;
     static const char *const want_env[3] = { "JSRF_CLOCK_CPU", "JSRF_CLOCK_GPU", "JSRF_CLOCK_MEM" };
     const char *e;
     u32 cur[3] = { 0, 0, 0 };
@@ -1102,25 +1042,20 @@ static void clock_watch_init(void)
         s_clock_want_mhz[i] = (u32)v;
     }
     if (clocks_read_mhz(cur) != 3) {
-        fprintf(stderr, "[SWITCH] clocks: watch on but rates not readable, staying observe-only\n");
+        fprintf(stderr, "[SWITCH] clocks: one-time check on but rates not readable, staying observe-only\n");
         return;
     }
-    memcpy(s_clock_orig_mhz, cur, sizeof cur);
-    s_clock_have_orig = 1;
-    atexit(clocks_restore);
-    fprintf(stderr, "[SWITCH] clocks: watch on, wanted cpu %u MHz, gpu %u MHz, mem %u MHz; "
-            "originals cpu %u MHz, gpu %u MHz, mem %u MHz\n",
+    fprintf(stderr, "[SWITCH] clocks: one-time check on, wanted cpu %u MHz, gpu %u MHz, mem %u MHz; "
+            "read cpu %u MHz, gpu %u MHz, mem %u MHz\n",
             s_clock_want_mhz[0], s_clock_want_mhz[1], s_clock_want_mhz[2],
             cur[0], cur[1], cur[2]);
     if (cur[0] != s_clock_want_mhz[0] || cur[1] != s_clock_want_mhz[1] || cur[2] != s_clock_want_mhz[2]) {
         int applied = clocks_apply_mhz(s_clock_want_mhz);
-        s_clock_resets++;
-        fprintf(stderr, "[SWITCH] clocks: re-applied wanted rates at start (%d/3 applied, reset #1)\n", applied);
+        fprintf(stderr, "[SWITCH] clocks: corrected at start (%d/3 applied; was cpu %u MHz, gpu %u MHz, mem %u MHz)\n",
+                applied, cur[0], cur[1], cur[2]);
+    } else {
+        fprintf(stderr, "[SWITCH] clocks: already at wanted rates, nothing to correct\n");
     }
-    if (R_SUCCEEDED(threadCreate(&watcher, clock_watcher, NULL, NULL, 0x4000, 0x2C, -2)))
-        threadStart(&watcher);
-    else
-        fprintf(stderr, "[SWITCH] clocks: watch thread did not start, staying observe-only\n");
 }
 
 /* [VBLJIT] accumulator reader (kernel_bridge.c; declared in
@@ -1557,7 +1492,7 @@ int nv_switch_main(int argc, char **argv, int (*host)(void))
 
     /* The main thread only waits from here on, but it may wait anywhere. */
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, app_core_mask());
-    clock_watch_init();
+    clock_check_once();
     start_perf_log();
 
     call.host = host;
@@ -1575,6 +1510,5 @@ int nv_switch_main(int argc, char **argv, int (*host)(void))
     jsrf_debug_server_stop();
 #endif
     fprintf(stderr, "[SWITCH] the engine returned %d\n", call.rc);
-    clocks_restore();
     return call.rc;
 }
