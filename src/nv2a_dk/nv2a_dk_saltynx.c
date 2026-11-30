@@ -6,10 +6,8 @@
  * Why the host writes it: SaltyNX's plugins never load into a homebrew
  * title, so nothing fills the blocks for JSRF; the host writes them
  * itself, a few stores into mapped memory per present. Without SaltyNX
- * this does nothing: one log line, then silent, and the connect is not
- * retried within the session (the 600-present retry applies only after
- * a mapped page is lost, so a late-appearing SaltyNX can still be
- * picked up after a loss).
+ * this does nothing: one log line, then silent, with the connect retried
+ * at most once every 600 presents in case SaltyNX appears late.
  *
  * Provenance: written fresh from the SaltyNX protocol as SaltyNX itself
  * defines it -- the NxFpsSharedBlock field order in
@@ -47,23 +45,14 @@
  * the mode; is_docked follows the live output height); a block
  * ReverseNX-RT owns is left alone.
  *
- * Threading: the connect runs on a background thread, spawned lazily
- * on the first present, so a wedged SaltySD service can never stall
- * present() (Boot 1: the present-thread connect hung on frame 1 and the
- * title never reached its main loop). The only cross-thread state is
- * s_connected / s_connect_failed, published with __atomic release /
- * acquire; the connect thread writes the page and block pointers before
- * the release store, and present() reads them only after the acquire
- * load sees the page mapped. The per-present writes still run on the
- * present thread alone, and a failed connect is never retried within
- * the session. A background thread wedged in the service call simply
- * never resolves; present() keeps returning immediately.
+ * Threading: present() runs on the NV2A poll thread and this writer's
+ * state lives there alone -- no locks, no cross-thread input except the
+ * env switch, read once.
  */
 #include "nv2a_dk_saltynx.h"
 
 #include <switch.h>
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -133,17 +122,11 @@ typedef struct {
 typedef char dk_salty_fps_size_check[sizeof(dk_salty_fps_t) == SALTY_FPS_BLOCK_SIZE ? 1 : -1];
 typedef char dk_salty_nxrt_size_check[sizeof(dk_salty_nxrt_t) == SALTY_NXRT_BLOCK_SIZE ? 1 : -1];
 
-/* Present-thread state, plus the connect handshake (see the header
- * comment above). s_connected / s_connect_failed are the only words
- * shared with the connect thread, always via __atomic release /
- * acquire; everything else below is present-thread-only. */
+/* Present-thread state only (see the header comment above). */
 static int s_enabled = -1;      /* -1 unread */
 static int s_tried;             /* a connect has been attempted at least once */
 static int s_logged_absent;     /* the one "no SaltyNX" line is out */
 static int s_connected;         /* the page is mapped and the blocks placed */
-static int s_connect_started;   /* the background connect thread is running */
-static int s_connect_failed;    /* the connect failed; never retry this session */
-static pthread_t s_connect_thread;
 static uint32_t s_retry_presents;
 static uint8_t *s_page;         /* the mapped 4 KB page */
 static SharedMemory s_shmem;
@@ -332,33 +315,8 @@ static int salty_connect(void)
         /* ReverseNX-RT owns it: read-only from here. */
         s_nxrt_off = (uint64_t)((const uint8_t *)s_nxrt - s_page);
     }
+    s_connected = 1;
     return 0;
-}
-
-/* The connect, on its own thread: present() must never wait on the
- * SaltySD service. On success the mapped line prints and the page is
- * published (release); on failure the absent line prints once and the
- * failure is published instead, so present() never retries it. A thread
- * wedged in the service call simply never publishes either. */
-static void *salty_connect_thread(void *arg)
-{
-    (void)arg;
-    if (salty_connect() == 0) {
-        fprintf(stderr, "  [DK] SaltyNX: overlay page mapped, fps block at +%llu,"
-                " ReverseNX block at +%llu%s\n",
-                (unsigned long long)s_fps_off,
-                (unsigned long long)(s_nxrt ? s_nxrt_off : 0),
-                s_nxrt ? "" : " (none)");
-        __atomic_store_n(&s_connected, 1, __ATOMIC_RELEASE);
-    } else {
-        if (!s_logged_absent) {
-            s_logged_absent = 1;
-            fprintf(stderr, "  [DK] SaltyNX: no SaltyNX shared page;"
-                    " Status Monitor Overlay will not see this title's fps\n");
-        }
-        __atomic_store_n(&s_connect_failed, 1, __ATOMIC_RELEASE);
-    }
-    return NULL;
 }
 
 /* One call in a resolution table: the bucket for (w, h), or the first
@@ -400,46 +358,32 @@ void dk_saltynx_present(uint32_t render_w, uint32_t render_h,
     }
     if (!s_enabled)
         return;
-    if (!__atomic_load_n(&s_connected, __ATOMIC_ACQUIRE)) {
-        /* No page yet. Connect once, on a background thread: a wedged
-         * SaltySD service must never stall present() (Boot 1). A failed
-         * connect is never retried within the session; the 600-present
-         * wait below applies only after a mapped page is lost. */
-        if (__atomic_load_n(&s_connect_failed, __ATOMIC_ACQUIRE))
+    if (!s_connected) {
+        if (s_tried && ++s_retry_presents < SALTY_RETRY_PRESENTS)
             return;
-        if (!s_connect_started) {
-            if (s_tried && ++s_retry_presents < SALTY_RETRY_PRESENTS)
-                return;
-            s_tried = 1;
-            s_retry_presents = 0;
-            s_connect_started = 1;
-            if (pthread_create(&s_connect_thread, NULL,
-                               salty_connect_thread, NULL) == 0) {
-                pthread_detach(s_connect_thread);
-            } else {
-                /* Spawn failed: never fall back to a direct connect --
-                 * that is the hang this change removes. Report once. */
-                s_connect_started = 0;
-                __atomic_store_n(&s_connect_failed, 1, __ATOMIC_RELEASE);
-                if (!s_logged_absent) {
-                    s_logged_absent = 1;
-                    fprintf(stderr, "  [DK] SaltyNX: no SaltyNX shared page;"
-                            " Status Monitor Overlay will not see this title's fps\n");
-                }
+        s_tried = 1;
+        s_retry_presents = 0;
+        if (salty_connect() != 0) {
+            if (!s_logged_absent) {
+                s_logged_absent = 1;
+                fprintf(stderr, "  [DK] SaltyNX: no SaltyNX shared page;"
+                        " Status Monitor Overlay will not see this title's fps\n");
             }
+            return;
         }
-        return;
+        fprintf(stderr, "  [DK] SaltyNX: overlay page mapped, fps block at +%llu,"
+                " ReverseNX block at +%llu%s\n",
+                (unsigned long long)s_fps_off,
+                (unsigned long long)(s_nxrt ? s_nxrt_off : 0),
+                s_nxrt ? "" : " (none)");
     }
     if (!s_fps || s_fps->magic != SALTY_FPS_MAGIC) {
         /* The page was rewritten under us: drop out and let the retry
-         * path place the blocks again (after the 600-present wait --
-         * the only retry left in the writer). */
+         * path place the blocks again. */
         fprintf(stderr, "  [DK] SaltyNX: shared page lost, will retry\n");
-        __atomic_store_n(&s_connected, 0, __ATOMIC_RELEASE);
+        s_connected = 0;
         s_fps = NULL;
         s_nxrt = NULL;
-        s_connect_started = 0;
-        s_retry_presents = 0;
         return;
     }
 
