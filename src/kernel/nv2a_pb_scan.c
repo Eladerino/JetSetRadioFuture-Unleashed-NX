@@ -631,15 +631,22 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
      * counters (LEVEL3-LEVERS-DESIGN.md §2.7): window deltas per frame,
      * with the mean run length per shape; zero when RECOMP_PB_BULKRUN
      * is off, which is how a null result is told from a lever that
-     * never ran. */
+     * never ran. The memo counts are the dispatch-memo counters
+     * (DISPATCH-MEMO-DESIGN.md §5): window deltas per frame, hits per
+     * class plus full-chain runs; zero when RECOMP_PB_DISPATCH_MEMO
+     * is off, same null-vs-never-ran distinction. */
     if (g_ws_level == 3 && i > 0 && (unsigned long)i < n) {
         static uint64_t last_straddle;
         static uint64_t last_bulk[4];
+        static uint64_t last_memo[8];
         uint64_t straddle = g_ws_vp_straddle - last_straddle;
         uint64_t bulk[4], d_bulk[4];
+        uint64_t memo[8], d_memo[8];
         double bulk_inc_calls, bulk_inc_words, bulk_inc_mean;
         double bulk_flat_calls, bulk_flat_words, bulk_flat_mean;
+        double memo_hits, memo_chain, memo_pct;
         extern void nv2a_pb_exec_bulk(uint64_t out[4]);
+        extern void nv2a_pb_exec_memo(uint64_t out[8]);
         last_straddle = g_ws_vp_straddle;
         nv2a_pb_exec_bulk(bulk);
         d_bulk[0] = bulk[0] - last_bulk[0];
@@ -656,6 +663,32 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
         bulk_flat_calls = (double)d_bulk[2] / f;
         bulk_flat_words = (double)d_bulk[3] / f;
         bulk_flat_mean = d_bulk[2] ? (double)d_bulk[3] / (double)d_bulk[2] : 0.0;
+        /* The dispatch-memo counters (DISPATCH-MEMO-DESIGN.md §5):
+         * window deltas per frame, same pattern as the bulk counters;
+         * zero when RECOMP_PB_DISPATCH_MEMO is off, which is how a null
+         * result is told from a lever that never ran. */
+        nv2a_pb_exec_memo(memo);
+        d_memo[0] = memo[0] - last_memo[0];
+        d_memo[1] = memo[1] - last_memo[1];
+        d_memo[2] = memo[2] - last_memo[2];
+        d_memo[3] = memo[3] - last_memo[3];
+        d_memo[4] = memo[4] - last_memo[4];
+        d_memo[5] = memo[5] - last_memo[5];
+        d_memo[6] = memo[6] - last_memo[6];
+        d_memo[7] = memo[7] - last_memo[7];
+        last_memo[0] = memo[0];
+        last_memo[1] = memo[1];
+        last_memo[2] = memo[2];
+        last_memo[3] = memo[3];
+        last_memo[4] = memo[4];
+        last_memo[5] = memo[5];
+        last_memo[6] = memo[6];
+        last_memo[7] = memo[7];
+        memo_chain = (double)d_memo[0] / f;
+        memo_hits = (double)(d_memo[1] + d_memo[2] + d_memo[3] + d_memo[4]
+                           + d_memo[5] + d_memo[6] + d_memo[7]) / f;
+        memo_pct = memo_hits + memo_chain > 0.0
+                 ? 100.0 * memo_hits / (memo_hits + memo_chain) : 0.0;
         i += snprintf(buf + i, n - (unsigned long)i,
                       "\n[perf] method split (RECOMP_WALKSPLIT=3): %.2f ms/frame in %.0f walks/frame ="
                       " decode %.2f, phases (index %.2f, vp %.2f, inline %.2f, loop %.2f),"
@@ -664,7 +697,9 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
                       " (probe ~%.2f ms/frame); vp straddle %llu words"
                       " (WS_FENCE/WS_RUN/WS_IDX read 0.00 by design at level 3)"
                       "; bulk inc %.1f calls/f, %.0f words/f (mean %.1f),"
-                      " flat %.1f calls/f, %.0f words/f (mean %.1f)",
+                      " flat %.1f calls/f, %.0f words/f (mean %.1f)"
+                      "; memo %.1f/f (%.1f%% of default-case), chain %.1f/f;"
+                      " rs %.0f, xf %.0f, vp %.0f, tex %.0f, vaoff %.0f, vafmt %.0f, imm %.0f",
                       (double)tot * k, (double)(walks - last_walks) / f,
                       d[WS_DECODE], d[MS_PH_IDX], d[MS_PH_VP], d[MS_PH_INL], d[MS_PH_LOOP],
                       d[MS_M_DRAW], d[MS_M_END], d[MS_M_CLEAR], d[WS_METHOD],
@@ -673,7 +708,12 @@ int nv2a_walksplit_report(char *buf, unsigned long n, double frames)
                       (double)(bounds - last_bounds) / f * s_ws_bound_ns / 1e6,
                       (unsigned long long)straddle,
                       bulk_inc_calls, bulk_inc_words, bulk_inc_mean,
-                      bulk_flat_calls, bulk_flat_words, bulk_flat_mean);
+                      bulk_flat_calls, bulk_flat_words, bulk_flat_mean,
+                      memo_hits, memo_pct, memo_chain,
+                      (double)d_memo[1] / f, (double)d_memo[2] / f,
+                      (double)d_memo[3] / f, (double)d_memo[4] / f,
+                      (double)d_memo[5] / f, (double)d_memo[6] / f,
+                      (double)d_memo[7] / f);
     }
     last_bounds = bounds;
     last_walks = walks;
