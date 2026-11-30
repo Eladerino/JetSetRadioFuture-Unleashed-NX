@@ -10,7 +10,8 @@
  *                             first launch unpacks into the folder
  *     save/                   the cache and the disk images
  *     settings                key=value lines, as on the other launchers
- *     Logs/last-run.log       this run's log (previous-run.log before it)
+ *     Logs/last-run.log       this run's log (the four before it:
+ *                               previous-run.log ... previous-run.4.log)
  *     tmp/                    TMPDIR (the platform layer's temp files)
  *
  * What the desktop launchers and the Android glue do before the engine
@@ -122,6 +123,12 @@ Result __wrap_threadCreate(Thread *t, ThreadFunc entry, void *arg,
 
 #ifndef JSRF_VERSION
 #define JSRF_VERSION "dev"
+#endif
+#ifndef JSRF_BUILD_DATE
+#define JSRF_BUILD_DATE "unknown"
+#endif
+#ifndef JSRF_BUILD_COMMIT
+#define JSRF_BUILD_COMMIT "unknown"
 #endif
 
 /* The in-game menu's About box asks the port for its version
@@ -339,7 +346,8 @@ static void drop_custom_tracks_readme(const char *dir)
     fclose(f);
 }
 
-/* Logs/last-run.log, the one before it kept as previous-run.log.
+/* Logs/last-run.log, the four before it kept as previous-run.log
+ * through previous-run.4.log.
  *
  * stdout and stderr (descriptors 1 and 2) are pointed at a device of
  * this file's own, so every write lands in memory and a thread moves it
@@ -459,7 +467,7 @@ static char s_logs_dir[1024];   /* <base>/Logs, for the profiler's file */
 static void open_log(const char *data)
 {
     static Thread flusher;
-    char logs[1024], last[1100], prev[1100];
+    char logs[1024], last[1100], prev[1100], prev2[1100], prev3[1100], prev4[1100];
     const char *d = getenv("JSRF_LOG_DIRECT");
     snprintf(logs, sizeof logs, "%s/Logs", data);
     snprintf(s_logs_dir, sizeof s_logs_dir, "%s", logs);
@@ -471,7 +479,13 @@ static void open_log(const char *data)
     mkdir_p(logs);
     snprintf(last, sizeof last, "%s/last-run.log", logs);
     snprintf(prev, sizeof prev, "%s/previous-run.log", logs);
-    remove(prev);
+    snprintf(prev2, sizeof prev2, "%s/previous-run.2.log", logs);
+    snprintf(prev3, sizeof prev3, "%s/previous-run.3.log", logs);
+    snprintf(prev4, sizeof prev4, "%s/previous-run.4.log", logs);
+    remove(prev4);
+    rename(prev3, prev4);
+    rename(prev2, prev3);
+    rename(prev, prev2);
     rename(last, prev);
     s_log_fd = open(last, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (s_log_fd < 0)
@@ -562,13 +576,19 @@ static const struct { const char *name, *var; int presence; } k_opts[] = {
     { "sample",       "JSRF_SAMPLE",         0 },
     { "log_direct",   "JSRF_LOG_DIRECT",     0 },
     { "log",          "JSRF_LOG",            0 },
+    { "clock_watch",  "JSRF_CLOCK_WATCH",    0 },
+    { "clock_cpu",    "JSRF_CLOCK_CPU",      0 },
+    { "clock_gpu",    "JSRF_CLOCK_GPU",      0 },
+    { "clock_mem",    "JSRF_CLOCK_MEM",      0 },
     { "dkserver",     "JSRF_DKSERVER",       0 },
     { "fast_gpu",     "RECOMP_NV2A_FLUSH_ACK", 0 },
+    { "guest_one_core", "RECOMP_GUEST_ONE_CORE", 0 },
     { "nintendo_layout", "RECOMP_NINTENDO_LAYOUT", 0 },
 #if defined(JSRF_DEKO3D)
     { "show_fps",     "RECOMP_DK_FPS",       0 },
     { "show_fps_ms",  "RECOMP_DK_FPS_MS",    0 },
     { "show_fps_drw", "RECOMP_DK_FPS_DRW",   0 },
+    { "saltynx_overlay", "RECOMP_DK_SALTY" "NX_OVERLAY", 0 },
 #else
     { "show_fps",     "RECOMP_SHOW_FPS",     0 },
 #endif
@@ -801,6 +821,19 @@ static u32 app_core_mask(void)
 static struct { Handle h; unsigned id; char what[8]; } s_threads[MAX_PROF_THREADS];
 static volatile int s_nthreads;
 
+/* Name this thread in the profiler's table, whichever placement put it
+ * where it is. Spread, pin and one-core placement all register here, so
+ * a thread placed by any of them is still sampled and named. */
+static void prof_note_thread(const char *what, unsigned id)
+{
+    int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
+    if (k < MAX_PROF_THREADS) {
+        s_threads[k].id = id;
+        snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
+        __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
+    }
+}
+
 void sw_thread_spread(const char *what, unsigned id);
 void sw_thread_spread(const char *what, unsigned id)
 {
@@ -811,14 +844,7 @@ void sw_thread_spread(const char *what, unsigned id)
     for (c = 0; c < 3; c++) if (mask & (1u << c)) cores[n++] = c;
     /* core 0 last: the main thread and the system's work live there */
     ideal = cores[(__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) + 1) % n];
-    {
-        int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
-        if (k < MAX_PROF_THREADS) {
-            s_threads[k].id = id;
-            snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
-            __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
-        }
-    }
+    prof_note_thread(what, id);
     rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal, mask);
     fprintf(stderr, "[SWITCH] thread %s %u: cores 0x%X, prefers %d%s\n",
             what, id, mask, ideal, R_SUCCEEDED(rc) ? "" : " (refused)");
@@ -847,17 +873,50 @@ void sw_thread_pin(const char *what, unsigned id, int core)
     Result rc;
     if (e && *e >= '0' && *e <= '2') core = *e - '0';
     if (core < 0 || core > 2 || !(mask & (1u << core))) { sw_thread_spread(what, id); return; }
-    {
-        int k = __atomic_fetch_add(&s_nthreads, 1, __ATOMIC_RELAXED);
-        if (k < MAX_PROF_THREADS) {
-            s_threads[k].id = id;
-            snprintf(s_threads[k].what, sizeof s_threads[k].what, "%s", what);
-            __atomic_store_n(&s_threads[k].h, threadGetCurHandle(), __ATOMIC_RELEASE);
-        }
-    }
+    prof_note_thread(what, id);
     rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     fprintf(stderr, "[SWITCH] thread %s %u: core %d only%s\n",
             what, id, core, R_SUCCEEDED(rc) ? "" : " (refused)");
+}
+
+/* ---- guest-one-core (Shadow-nx threading, re-implemented) ------------
+ *
+ * Shadow-nx pins every thread that runs guest code to core 0, because
+ * its title hands data between threads with plain stores and loads and
+ * relies on the Xbox's single CPU for ordering; the title's own
+ * priorities are kept, not flattened. This is a fresh implementation
+ * of that mechanism, written from the description in the verify
+ * report; no Shadow code was copied (Shadow is GPL-3.0, JSRF is MIT).
+ *
+ * JSRF does the opposite today: thread_trampoline() spreads every
+ * guest thread round-robin over cores 0-2, and the single-CPU
+ * assumption is carried by the guest lock instead. This is an
+ * experiment, default off: RECOMP_GUEST_ONE_CORE=1 (or
+ * guest_one_core=1 in options.txt) places each guest thread on core 0
+ * only. It touches guest threads only -- sw_thread_spread itself is
+ * unchanged, so host threads (queue renderer, ack, GL device) keep
+ * their placement. Priorities are NOT applied here: the title's
+ * priorities keep being recorded as today, never newly applied to
+ * Horizon priorities; that is a second, separate experiment.
+ *
+ * Returns 1 when it placed the thread (toggle on), 0 when it did not
+ * (toggle off, or core 0 not in the process mask): the caller then
+ * falls back to sw_thread_spread. */
+int sw_thread_guest_one_core(const char *what, unsigned id);
+int sw_thread_guest_one_core(const char *what, unsigned id)
+{
+    static int on = -1;
+    u32 mask;
+    Result rc;
+    if (on < 0) { const char *e = getenv("RECOMP_GUEST_ONE_CORE"); on = e && atoi(e) ? 1 : 0; }
+    if (!on) return 0;
+    mask = app_core_mask();
+    if (!(mask & 1u)) return 0;
+    prof_note_thread(what, id);
+    rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 1u);
+    fprintf(stderr, "[SWITCH] thread %s %u: core 0 only (guest_one_core)%s\n",
+            what, id, R_SUCCEEDED(rc) ? "" : " (refused)");
+    return 1;
 }
 
 /* Every two seconds, how busy each core was, and now and then the clocks
@@ -878,25 +937,125 @@ static void core_sampler(void *arg)
     }
 }
 
-static void log_clocks(void)
+/* ---- one-time clock check at startup (Shadow-nx clock watch, simplified) ----
+ *
+ * Shadow-nx watches the three clock rates once a second, re-applies a
+ * wanted rate when the system or sys-clk moves it, and restores the
+ * originals on exit. This is a fresh implementation of that mechanism,
+ * written from the description in the verify report; no Shadow code
+ * was copied (Shadow is GPL-3.0, JSRF is MIT).
+ *
+ * JSRF's half of it already existed: log_clocks() below reads the rates
+ * every 30 s for the stock-clock gate in the flight harness. The full
+ * watch / re-apply / restore loop landed as item 4 (commit d082905)
+ * and flew as Boot 8 -- and the flight proved only the start re-apply
+ * matters: it corrected a 307 MHz GPU lottery draw to 384 at start,
+ * then the watcher fired not once more in ~8 min. So the loop is gone
+ * (Nov 30, 2026 simplification): no watcher thread, no dock handling,
+ * no restore on exit. What remains is a one-time check at startup, at
+ * the same early point the old init ran.
+ *
+ * JSRF's wanted rate is stock (1020/384/1331 MHz, or lower values
+ * from options.txt), so this check is a stock-enforcer, not a
+ * boost-keeper. Default-off, on purpose: JSRF never set clocks
+ * before, and a silent re-apply would fight sys-clk and could mask a
+ * harness misconfiguration (a boosted launch title ID) by hiding it
+ * instead of exposing it. clock_watch=1 in options.txt turns it on;
+ * the readback logging stays always-on as before. */
+
+static const struct { PcvModuleId id; const char *name; u32 stock_mhz; } k_clock_mods[] = {
+    { PcvModuleId_CpuBus, "cpu", 1020 }, { PcvModuleId_GPU, "gpu", 384 }, { PcvModuleId_EMC, "mem", 1331 },
+};
+static u32 s_clock_want_mhz[3] = { 1020, 384, 1331 };
+
+static int clocks_init_ok(void)
 {
     static int ok = -1;
-    static const struct { PcvModuleId id; const char *name; } m[] = {
-        { PcvModuleId_CpuBus, "cpu" }, { PcvModuleId_GPU, "gpu" }, { PcvModuleId_EMC, "mem" },
-    };
-    u32 hz[3] = { 0, 0, 0 };
-    int i;
     if (ok < 0) ok = hosversionAtLeast(8, 0, 0) && R_SUCCEEDED(clkrstInitialize());
-    if (!ok) { fprintf(stderr, "[SWPERF] clocks: not readable here\n"); return; }
+    return ok;
+}
+
+/* Reads all three rates in MHz; returns how many were read. */
+static int clocks_read_mhz(u32 mhz[3])
+{
+    int i, n = 0;
+    if (!clocks_init_ok()) return 0;
     for (i = 0; i < 3; i++) {
         ClkrstSession s;
-        if (R_SUCCEEDED(clkrstOpenSession(&s, m[i].id, 3))) {
-            clkrstGetClockRate(&s, &hz[i]);
+        u32 hz = 0;
+        mhz[i] = 0;
+        if (R_SUCCEEDED(clkrstOpenSession(&s, k_clock_mods[i].id, 3))) {
+            if (R_SUCCEEDED(clkrstGetClockRate(&s, &hz)))
+                mhz[i] = hz / 1000000;
+            clkrstCloseSession(&s);
+        }
+        if (mhz[i]) n++;
+    }
+    return n;
+}
+
+/* Applies the given rates in MHz; returns how many sets succeeded. */
+static int clocks_apply_mhz(const u32 mhz[3])
+{
+    int i, n = 0;
+    if (!clocks_init_ok()) return 0;
+    for (i = 0; i < 3; i++) {
+        ClkrstSession s;
+        if (R_SUCCEEDED(clkrstOpenSession(&s, k_clock_mods[i].id, 3))) {
+            if (R_SUCCEEDED(clkrstSetClockRate(&s, mhz[i] * 1000000u))) n++;
             clkrstCloseSession(&s);
         }
     }
+    return n;
+}
+
+static void log_clocks(void)
+{
+    u32 mhz[3] = { 0, 0, 0 };
+    if (clocks_read_mhz(mhz) == 0) {
+        fprintf(stderr, "[SWPERF] clocks: not readable here\n");
+        return;
+    }
     fprintf(stderr, "[SWPERF] clocks: cpu %u MHz, gpu %u MHz, mem %u MHz\n",
-            hz[0] / 1000000, hz[1] / 1000000, hz[2] / 1000000);
+            mhz[0], mhz[1], mhz[2]);
+}
+
+/* One-time startup check: read the rates once; if any domain differs
+ * from the wanted rates, apply the wanted rates once and log the
+ * pre-apply rates and how many sets succeeded. If all match, log a
+ * clean pass. No thread, no polling, no dock handling, no restore. */
+static void clock_check_once(void)
+{
+    static const char *const want_env[3] = { "JSRF_CLOCK_CPU", "JSRF_CLOCK_GPU", "JSRF_CLOCK_MEM" };
+    const char *e;
+    u32 cur[3] = { 0, 0, 0 };
+    int i;
+    e = getenv("JSRF_CLOCK_WATCH");
+    if (!e || atoi(e) == 0) return;   /* default off: observe only */
+    for (i = 0; i < 3; i++) {
+        const char *w = getenv(want_env[i]);
+        long v;
+        if (!w) continue;
+        v = atol(w);
+        if (v < 1) v = 1;
+        if (v > (long)k_clock_mods[i].stock_mhz) v = (long)k_clock_mods[i].stock_mhz;
+        s_clock_want_mhz[i] = (u32)v;
+    }
+    if (clocks_read_mhz(cur) != 3) {
+        fprintf(stderr, "[SWITCH] clocks: one-time check on but rates not readable, staying observe-only\n");
+        return;
+    }
+    fprintf(stderr, "[SWITCH] clocks: one-time check on, wanted cpu %u MHz, gpu %u MHz, mem %u MHz; "
+            "read cpu %u MHz, gpu %u MHz, mem %u MHz\n",
+            s_clock_want_mhz[0], s_clock_want_mhz[1], s_clock_want_mhz[2],
+            cur[0], cur[1], cur[2]);
+    if (cur[0] != s_clock_want_mhz[0] || cur[1] != s_clock_want_mhz[1] || cur[2] != s_clock_want_mhz[2]) {
+        int applied = clocks_apply_mhz(s_clock_want_mhz);
+        fprintf(stderr, "[SWITCH] clocks: corrected at start (%d/3 applied; was cpu %u MHz, gpu %u MHz, mem %u MHz)\n",
+                applied, cur[0], cur[1], cur[2]);
+    } else {
+        fprintf(stderr, "[SWITCH] clocks: already at wanted rates, nothing to correct\n");
+    }
 }
 
 /* [VBLJIT] accumulator reader (kernel_bridge.c; declared in
@@ -908,6 +1067,7 @@ static void perf_reporter(void *arg)
     u64 pi[3] = { 0 }, pt[3] = { 0 };
     u32 mask = app_core_mask();
     int round = 0, c;
+    static u64 last_alive;      /* tick of the last [SWITCH] alive line */
     (void)arg;
     for (;; round++) {
         char line[160];
@@ -922,6 +1082,19 @@ static void perf_reporter(void *arg)
             pi[c] = i; pt[c] = t;
         }
         if (round) fprintf(stderr, "%s\n", line);
+        /* Named heartbeat: one [SWITCH] alive line every 5 s, so a log
+         * that stops with these still coming reads as a hang. The loop
+         * wakes every 2 s; the tick check, not the round count, sets
+         * the 5 s spacing. */
+        {
+            u64 now = armGetSystemTick();
+            if (!last_alive)
+                last_alive = now;
+            else if (now - last_alive >= armGetSystemTickFreq() * 5) {
+                last_alive = now;
+                fprintf(stderr, "[SWITCH] alive\n");
+            }
+        }
 #if defined(JSRF_DEKO3D)
         if (round) {
             /* 4096, as in skeammer's caller: his full [perf] report is
@@ -1278,6 +1451,11 @@ int nv_switch_main(int argc, char **argv, int (*host)(void))
     setenv("TMPDIR", tmp, 1);
     fprintf(stderr, "[SWITCH] JSRF Unleashed %s\n[SWITCH] game: %s\n"
                     "[SWITCH] data: %s\n", JSRF_VERSION, game, base);
+    /* Build stamp: version + build date + commit, so a submitted log
+     * ties to a commit (tools/check_log.py matches this line against
+     * the repo's HEAD). */
+    fprintf(stderr, "[SWITCH] build %s (%s, commit %s)\n",
+            JSRF_VERSION, JSRF_BUILD_DATE, JSRF_BUILD_COMMIT);
     /* The base addr2line offsets in a crash report are relative to. */
     fprintf(stderr, "[SWITCH] module base %p\n", (void *)module_base());
     fprintf(stderr, "[SWITCH] options:%s\n", s_env_files ? s_env_seen
@@ -1314,6 +1492,7 @@ int nv_switch_main(int argc, char **argv, int (*host)(void))
 
     /* The main thread only waits from here on, but it may wait anywhere. */
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, app_core_mask());
+    clock_check_once();
     start_perf_log();
 
     call.host = host;

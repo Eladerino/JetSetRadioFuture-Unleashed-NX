@@ -755,6 +755,7 @@ BOOL ReleaseMutex(HANDLE h)
 
 #if defined(__SWITCH__)
 void sw_thread_spread(const char *what, unsigned id);   /* port/switch */
+int sw_thread_guest_one_core(const char *what, unsigned id);   /* port/switch */
 #endif
 
 #if defined(JSRF_GUEST_REGS_IN_CPU)
@@ -770,13 +771,107 @@ static void *jsrf_start_adapter(void *v)
 }
 #endif
 
+/* ── Host-thread reap: a finished guest thread gives its host stack back ──
+ *
+ * Mechanism re-implemented from the description in the Shadow-nx steal
+ * notes (item 5), not copied from Shadow's GPL-3.0 code; JSRF is MIT.
+ * The shape is the one already in-tree in the debug server
+ * (src/nv2a_dk/debug_server.cpp: g_done / join_done()): libnx has no
+ * pthread_detach, so a thread that merely returns keeps its host stack
+ * (4 MiB floor on Switch) and its kernel thread for the rest of the
+ * session. Every guest thread created here is joinable but nothing ever
+ * joined one, so a title that churns workers would ratchet the heap down
+ * one stack at a time with memory still free in pieces.
+ *
+ * So the trampoline records its own pthread on return, and the next
+ * CreateThread joins everything recorded before creating. Only threads
+ * already recorded as finished are ever joined, so the join returns at
+ * once and the creator is never stalled -- the one exception is a
+ * microsecond: the recorder is still unwinding between noting itself
+ * done and actually returning, and a join landing in that window waits
+ * for the return to complete. The list is bounded (64): past that,
+ * finished threads are counted as dropped and their stacks stay until
+ * process exit. If the drop counter ever moves, raise the cap.
+ *
+ * Counters are the valuable half: they measure the churn rate that
+ * decides whether this pool matters at all. They are printed by the
+ * [THREADS] report and by the boot self-test in kernel_bridge.c. */
+#define W32_DONE_MAX 64
+static pthread_t g_w32_done[W32_DONE_MAX];
+static int g_w32_done_n = 0;
+static pthread_mutex_t g_w32_done_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_w32_started = 0;
+static unsigned long g_w32_reaped = 0;
+static unsigned long g_w32_reap_dropped = 0;
+static unsigned long g_w32_create_failed = 0;
+
+static void w32_note_done(pthread_t t)
+{
+    pthread_mutex_lock(&g_w32_done_lock);
+    if (g_w32_done_n < W32_DONE_MAX)
+        g_w32_done[g_w32_done_n++] = t;
+    else
+        g_w32_reap_dropped++;
+    pthread_mutex_unlock(&g_w32_done_lock);
+}
+
+/* Join every recorded finished thread and return how many were joined. */
+static unsigned long w32_reap_done(void)
+{
+    pthread_t done[W32_DONE_MAX];
+    int n = 0, i;
+    unsigned long reaped = 0;
+
+    pthread_mutex_lock(&g_w32_done_lock);
+    n = g_w32_done_n;
+    for (i = 0; i < n; i++) done[i] = g_w32_done[i];
+    g_w32_done_n = 0;
+    pthread_mutex_unlock(&g_w32_done_lock);
+
+    for (i = 0; i < n; i++)
+        if (pthread_join(done[i], NULL) == 0)
+            reaped++;
+
+    if (reaped) {
+        pthread_mutex_lock(&g_w32_done_lock);
+        g_w32_reaped += reaped;
+        pthread_mutex_unlock(&g_w32_done_lock);
+    }
+    return reaped;
+}
+
+void w32_thread_counters(unsigned long *started, unsigned long *reaped,
+                         unsigned long *pending, unsigned long *dropped,
+                         unsigned long *failed)
+{
+    pthread_mutex_lock(&g_w32_done_lock);
+    if (started) *started = g_w32_started;
+    if (reaped) *reaped = g_w32_reaped;
+    if (pending) *pending = (unsigned long)g_w32_done_n;
+    if (dropped) *dropped = g_w32_reap_dropped;
+    if (failed) *failed = g_w32_create_failed;
+    pthread_mutex_unlock(&g_w32_done_lock);
+}
+
+/* Run one reap pass now (the boot self-test's final pass). */
+void w32_reap_done_now(void)
+{
+    (void)w32_reap_done();
+}
+
 static void *thread_trampoline(void *arg)
 {
     w32_object *o = (w32_object *)arg;
     t_self_obj = o;
     t_tid      = o->tid;
 #if defined(__SWITCH__)
-    sw_thread_spread("tid", (unsigned)o->tid);
+    /* Guest-one-core experiment (RECOMP_GUEST_ONE_CORE=1): every guest
+     * thread on core 0 only, the Xbox's one CPU. Off by default, and
+     * when it is off -- or core 0 is not available -- this falls back
+     * to the spread placement below. Host threads never come through
+     * here, so their placement is untouched. */
+    if (!sw_thread_guest_one_core("tid", (unsigned)o->tid))
+        sw_thread_spread("tid", (unsigned)o->tid);
 #endif
 
     /* CREATE_SUSPENDED gate */
@@ -804,6 +899,7 @@ static void *thread_trampoline(void *arg)
     pthread_mutex_unlock(&o->lock);
 
     obj_release(o);   /* drop the trampoline's reference */
+    w32_note_done(pthread_self());
     return NULL;
 }
 
@@ -835,15 +931,29 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
     if (stackSize)
         pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
 
+    /* Reap finished threads before creating: the done list is the only
+     * place a finished thread's host stack is reclaimed. */
+    w32_reap_done();
     if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
-        pthread_attr_destroy(&attr);
-        o->refcount = 1;
-        obj_release(o);
-        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return NULL;
+        /* One retry after a join pass: if the failure was stack
+         * exhaustion, the reap above may have freed enough to fit. */
+        w32_reap_done();
+        if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
+            pthread_attr_destroy(&attr);
+            pthread_mutex_lock(&g_w32_done_lock);
+            g_w32_create_failed++;
+            pthread_mutex_unlock(&g_w32_done_lock);
+            o->refcount = 1;
+            obj_release(o);
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return NULL;
+        }
     }
     pthread_attr_destroy(&attr);
     o->thread_joinable = 1;
+    pthread_mutex_lock(&g_w32_done_lock);
+    g_w32_started++;
+    pthread_mutex_unlock(&g_w32_done_lock);
 
     if (threadId) *threadId = o->tid;
     return (HANDLE)o;
@@ -861,6 +971,7 @@ VOID ExitThread(DWORD exitCode)
         pthread_mutex_unlock(&o->lock);
         obj_release(o);
     }
+    w32_note_done(pthread_self());
     pthread_exit(NULL);
 }
 

@@ -88,9 +88,13 @@
  *   RECOMP_DK_DRAWSYNC=1    every draw waited for alone (=<n>: from n seconds
  *                           in), so a GPU fault names its draw (slow)
  *   RECOMP_DK_NODRAW=1      phase 1 behaviour: draws counted, not drawn
+ *   RECOMP_DK_SALTYNX_OVERLAY=1   SaltyNX overlay writer (default off: fps +
+ *                           resolution into SaltyNX's shared page for
+ *                           Status Monitor Overlay; unset or =0 disables it)
  *   RECOMP_VSH_MUL_ZERO=0   IEEE multiplies in vertex programs (A/B)
  */
 #include "nv2a_dk.h"
+#include "nv2a_dk_saltynx.h"
 #include "nv2a_dk_shaders.h"
 #include "nv2a_dk_pack.h"
 #include "dk_compile.h"
@@ -4280,6 +4284,18 @@ static void present(int show_loading)
         fprintf(stderr, "  [DK] frame %u presented\n", s_frames);
         log_sync();
     }
+    /* The SaltyNX overlay writer: Status Monitor Overlay / Horizon OC
+     * Monitor read fps + resolution from SaltyNX's shared page, and
+     * SaltyNX plugins never load into a homebrew title, so the host
+     * writes the blocks itself. No-op without SaltyNX; the corner
+     * counter above is untouched. s_last is still this frame's surface
+     * here (frame_begin() has not run): its physical size is the
+     * render resolution, s_fb_w/s_fb_h the presented viewport. */
+    {
+        DkSurf *rs = s_last;
+        dk_saltynx_present(rs ? rs->pw : s_fb_w, rs ? rs->ph : s_fb_h,
+                           s_fb_w, s_fb_h);
+    }
     /* The draw-log latch reads the just-finished frame here, before
      * frame_begin() resets s_draws_at_begin: s_draws - s_draws_at_begin
      * is still that frame's draw count. */
@@ -6334,6 +6350,14 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
  * card or the game's own work on what it read, and this tells them apart. */
 extern void xbox_io_totals(uint64_t out[10]);
 
+/* Pacing buckets for the [perf] report (the pacing line of Shadow-nx's
+ * perf log, re-implemented in JSRF's own terms): frames over 18/25/34 ms
+ * plus the longest frame in the window. Counted here, where hitch_check
+ * already measures the frame-to-frame tick delta; nv2a_dk_perf prints
+ * them and resets them with the other counters. */
+static uint32_t s_pace_over18, s_pace_over25, s_pace_over34;
+static uint64_t s_pace_longest_ms;
+
 static void hitch_check(void)
 {
     static uint64_t last, window, r_last, bytes_last, io_last[10];
@@ -6351,6 +6375,15 @@ static void hitch_check(void)
         s_hitch_cap = s_hitch_ms >= 50 ? 30u : 1200u;
         if (s_hitch_ms != 50)
             fprintf(stderr, "  [DK] [hitch] lines for frames over %u ms (RECOMP_DK_HITCH_MS)\n", s_hitch_ms);
+    }
+    if (last) {
+        /* Every frame, not just the hitches: the bucket counts and the
+         * longest frame for this [perf] window. */
+        uint64_t frame_ms = (now - last) * 1000 / freq;
+        if (frame_ms > 18) s_pace_over18++;
+        if (frame_ms > 25) s_pace_over25++;
+        if (frame_ms > 34) s_pace_over34++;
+        if (frame_ms > s_pace_longest_ms) s_pace_longest_ms = frame_ms;
     }
     uint64_t rt = s_st.t_draw + s_st.t_clear + s_st.t_flip;
     uint64_t io[10], d[10];
@@ -6593,6 +6626,19 @@ void nv2a_dk_perf(char *buf, size_t n, double secs)
         }
     }
     {
+        /* Pacing buckets + the fps this block already implies (frames over
+         * the window seconds): the 18-34 ms band is where a 99th Street
+         * crowd shows before any single frame is a [hitch] line. */
+        size_t at = strlen(buf);
+        if (at + 160 < n)
+            at += (size_t)snprintf(buf + at, n - at,
+                     "\n[perf] pacing: %.1f fps, %u frames over 18 ms, %u over 25 ms,"
+                     " %u over 34 ms, longest %llu ms",
+                     secs > 0.0 ? (double)frames / secs : 0.0,
+                     s_pace_over18, s_pace_over25, s_pace_over34,
+                     (unsigned long long)s_pace_longest_ms);
+    }
+    {
         /* RECOMP_DK_THREAD: is the renderer thread starved, or the executor
          * held back by it? */
         size_t at = strlen(buf);
@@ -6614,6 +6660,8 @@ void nv2a_dk_perf(char *buf, size_t n, double secs)
     memset(&s_st, 0, sizeof s_st);
     s_data_clean_ticks = 0;
     s_keys_new = 0;
+    s_pace_over18 = s_pace_over25 = s_pace_over34 = 0;
+    s_pace_longest_ms = 0;
 }
 
 uint32_t nv2a_dk_frame_count(void) { return s_frames; }

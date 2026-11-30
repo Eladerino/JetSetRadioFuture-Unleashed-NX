@@ -174,6 +174,18 @@ int    GetThreadPriority(HANDLE h);
 VOID   SwitchToThread(void);
 DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
 
+/* Host-thread reap counters (win32_compat.c): threads started through
+ * CreateThread, threads whose host stack has been reclaimed by joining,
+ * finished threads still waiting on the done list, done-list overflows
+ * (stack reclaimed only at process exit), and CreateThread failures.
+ * Any NULL out-pointer is skipped. */
+VOID   w32_thread_counters(unsigned long *started, unsigned long *reaped,
+                           unsigned long *pending, unsigned long *dropped,
+                           unsigned long *failed);
+
+/* Run one reap pass now: join every finished thread on the done list. */
+VOID   w32_reap_done_now(void);
+
 /* ---- Sleep ------------------------------------------------------------ */
 VOID  Sleep(DWORD ms);
 DWORD SleepEx(DWORD ms, BOOL alertable);

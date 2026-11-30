@@ -15,6 +15,7 @@ add_library(xbox_nv2a_dk STATIC
     nv2a_dk.c
     nv2a_dk_menu.c
     nv2a_dk_compat.c
+    nv2a_dk_saltynx.c
     # The shared debug server core (debug_server.*, vendored from
     # SwitchWakerHD through spm-nx: byte-identical, do not fork) and
     # this port's commands for it (jsrf_debug_server.cpp). Off unless
