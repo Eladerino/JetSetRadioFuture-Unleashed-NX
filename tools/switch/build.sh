@@ -45,14 +45,8 @@
 #              WORK_DIR): the .nro, a fresh options.txt at the release
 #              defaults, READ-ME-FIRST.txt, an empty game/ folder and the
 #              license texts (LICENSE, NOTICE, LICENSES/) under
-#              switch/jsrf-unleashed/, plus a baked dk_shaders.pak (see
-#              DK_BAKE_PACK below), for a GitHub release. Build with
+#              switch/jsrf-unleashed/, for a GitHub release. Build with
 #              the release tag checked out.
-#   DK_BAKE_PACK  path to a pre-baked dk_shaders.pak to ship in the
-#              release zip instead of baking one from the game's XBE
-#              (tools/dk_bake). Unset means bake from the XBE when it
-#              is there; a failed bake only warns, and the zip ships
-#              without the pack -- the console builds it on first start.
 #   EXPORT_DIR  a folder the finished .nro is also copied to, for dragging
 #              onto the SD card (default under WSL: Switch Ports\JSRF\jsrf-unleashed-switch
 #              in your Windows profile; "none" turns it off). Only the .nro
@@ -443,11 +437,10 @@ fi
 # options.txt: that one is the tester's, with whatever diagnostics were
 # turned on), READ-ME-FIRST.txt, an empty game/ folder for a fresh
 # install to drop its own game files into (never the game's files
-# themselves), the license texts the code's licenses require to
-# travel with copies (LICENSE, NOTICE, LICENSES/), and a baked
-# dk_shaders.pak (below) so a fresh install starts with a full shader
-# pack. Named after the tag the tree is at; build on the release tag
-# so the .nro carries that version.
+# themselves) and the license texts the code's licenses require to
+# travel with copies (LICENSE, NOTICE, LICENSES/). Named after the tag
+# the tree is at; build on the release tag so the .nro carries that
+# version.
 if [ "${RELEASE:-0}" = "1" ]; then
     VER="$(git -C "$FORK_DIR" describe --tags --match 'v[0-9]*' --dirty 2>/dev/null || echo unknown)"
     case "$VER" in
@@ -464,29 +457,6 @@ if [ "${RELEASE:-0}" = "1" ]; then
     cp "$DIST/READ-ME-FIRST.txt" "$REL_DIR/READ-ME-FIRST.txt"
     cp "$FORK_DIR/LICENSE" "$FORK_DIR/NOTICE" "$REL_DIR/"
     cp -r "$FORK_DIR/LICENSES" "$REL_DIR/LICENSES"
-    # A baked shader pack for a fresh install (tools/dk_bake): the game's
-    # XBE baked off-console into dk_shaders.pak, so first start finds the
-    # pack whole and skips the dk_compile_wait hitch. Best effort only: a
-    # missing XBE, a failed tool build or a failed bake only warns, and the
-    # release still ships -- the console builds the pack itself on first
-    # start. DK_BAKE_PACK ships a pre-baked pack instead of baking one.
-    if [ -n "${DK_BAKE_PACK:-}" ]; then
-        if [ -f "$DK_BAKE_PACK" ]; then
-            cp "$DK_BAKE_PACK" "$REL_DIR/dk_shaders.pak"
-            say "shader pack: shipped pre-baked $DK_BAKE_PACK"
-        else
-            echo "WARNING: DK_BAKE_PACK=$DK_BAKE_PACK not found; no shader pack in the zip"
-        fi
-    elif [ -f "$WORK_DIR/game_extracted/default.xbe" ]; then
-        say "shader pack: baking from the game's XBE (tools/dk_bake)"
-        if "$FORK_DIR/tools/dk_bake/build-host.sh" >"$WORK_DIR/logs/dk_bake.log" 2>&1 && \
-           "$FORK_DIR/tools/dk_bake/build/dk_bake" bake --xbe "$WORK_DIR/game_extracted/default.xbe" --out "$REL_DIR/dk_shaders.pak" >>"$WORK_DIR/logs/dk_bake.log" 2>&1; then
-            say "shader pack: baked into the release zip (see $WORK_DIR/logs/dk_bake.log)"
-        else
-            echo "WARNING: shader-pack bake failed (see $WORK_DIR/logs/dk_bake.log); no dk_shaders.pak in the zip -- the console builds it on first start"
-            rm -f "$REL_DIR/dk_shaders.pak"
-        fi
-    fi
     ZIP_DIR="$WORK_DIR"
     [ -n "${EXPORTED:-}" ] && ZIP_DIR="$EXPORTED"
     ZIP="$ZIP_DIR/jsrf-unleashed-$VER.zip"
