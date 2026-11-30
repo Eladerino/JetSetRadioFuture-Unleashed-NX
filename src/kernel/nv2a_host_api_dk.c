@@ -11,6 +11,7 @@
  * compiled only into Deko3D builds (src/kernel/CMakeLists.txt), so the
  * OpenGL build's own definitions are never duplicated.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -116,7 +117,11 @@ int nv2a_wide_stretch(void)
     return g_wide_stretch;
 }
 
-void nv2a_set_wide_stretch(int on) { g_wide_stretch = on ? 1 : 0; }
+void nv2a_set_wide_stretch(int on)
+{
+    g_wide_stretch = on ? 1 : 0;
+    fprintf(stderr, "[WIDE] wide_stretch: latch=%d\n", g_wide_stretch);
+}
 
 int nv2a_wide_scene(void)
 {

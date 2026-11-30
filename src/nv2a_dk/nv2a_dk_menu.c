@@ -664,6 +664,7 @@ static void wide_set(intptr_t a, int i)
 { int on = i != 0, stretch = i == 1;
   (void)a;
   nv2a_set_widescreen(on); nv2a_set_wide_stretch(stretch);
+  fprintf(stderr, "[WIDE] wide_set: row %d -> widescreen %d stretch %d (latch %d)\n", i, on, stretch, nv2a_wide_stretch());
   setenv("RECOMP_WIDESCREEN", on ? "1" : "0", 1);
   cfg_set("widescreen", on); options_set_int("widescreen", on);
   cfg_set("stretch", stretch); options_set_int("stretch", stretch);
