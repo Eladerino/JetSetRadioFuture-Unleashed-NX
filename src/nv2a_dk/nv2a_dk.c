@@ -6002,6 +6002,16 @@ static void ws_squeeze_set(const Nv2aRawBatch *b, const uint32_t *r, UboVsDraw *
     vd->wide[0] = 1.0f; vd->wide[1] = 0.0f; vd->wide[2] = 0.0f; vd->wide[3] = 0.0f;
     if (!nv2a_wide_scene())
         return;
+    /* Only draws on the 640x480 screen squeeze: a draw rendering into a
+     * smaller target (the boost-blur target, a character-select preview)
+     * is squeezed only once, by its paste draw onto the screen. Squeezing
+     * the render into the small target too double-squeezes it: 0.75 in
+     * the target times 0.75 at the paste leaves the blur at 0.75 of the
+     * display width after present's un-squeeze, and the feedback smears
+     * it -- the boost glitch. The scissor already gates the same way
+     * (ws_k_for_surface); the squeeze must agree. */
+    if (b->surface.width != 640 || b->surface.height != 480)
+        return;
     if (!said_on) {
         said_on = 1;
         fprintf(stderr, "[WS] squeeze on: every 640x480 draw squeezed by k=%.4f (RECOMP_WS_MODE=squeeze)\n",
