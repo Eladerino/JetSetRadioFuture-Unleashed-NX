@@ -2970,7 +2970,7 @@ static int ws_hold_on(void)
     return nv2a_ws_hold43_on() && nv2a_ws_squeeze_mode();
 }
 
-static void ws_hold43(void)
+static void ws_hold43(const char *site)
 {
     if (!ws_hold_on())
         return;
@@ -2978,7 +2978,7 @@ static void ws_hold43(void)
     nv2a_set_wide_scene(0);
     if (!s_ws_held) {
         s_ws_held = 1;
-        fprintf(stderr, "[WS] 4:3 screen: shown 4:3\n");
+        fprintf(stderr, "[WS] 4:3 screen: shown 4:3 (site %s)\n", site);
     }
 }
 
@@ -2986,7 +2986,7 @@ static void ws_hold43(void)
     extern void name##_gen(void); \
     void name(void) \
     { \
-        ws_hold43(); \
+        ws_hold43(#name); \
         name##_gen(); \
     }
 /* One per line as well as inside the macro: the pipeline's manual_scan finds
@@ -2996,7 +2996,19 @@ extern void sub_00077730_gen(void);
 extern void sub_0011AC50_gen(void);
 extern void sub_0007D100_gen(void);
 extern void sub_0007CFE0_gen(void);
-WS_HOLD43(sub_00077730)   /* menu frame start */
+/* Menu frame start is NOT a hold site: sub_00077730 runs every frame
+ * of the pause/garage menus, the music menu and the map, and holding it
+ * at 4:3 pillarboxed the picture whenever the menu opened (the bar in
+ * the Nov 30 hands-on session, Hold43 episode 2). The forwarding
+ * wrapper stays: the generated body is emitted as sub_00077730_gen
+ * because the extern declaration above is present, and the dispatch
+ * table calls sub_00077730, so a plain wrapper is what keeps the symbol
+ * contract under SKIP_RECOMP=1. A full regen would let this wrapper go
+ * away. */
+void sub_00077730(void)
+{
+    sub_00077730_gen();
+}
 WS_HOLD43(sub_0011AC50)   /* character select */
 WS_HOLD43(sub_0007D100)   /* VS setup */
 WS_HOLD43(sub_0007CFE0)   /* graffiti select */
