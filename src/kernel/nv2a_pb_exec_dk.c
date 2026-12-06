@@ -143,6 +143,25 @@ static uint32_t dma_resolve(uint32_t offset)
     return (uint64_t)offset < XBOX_CONTIG_SIZE ? XBOX_CONTIG_BASE + offset : offset;
 }
 
+/* Whether a guest VA is backed by the guest mapping -- fence_readable
+ * (xbox_memory_layout.c) in shape: the contiguous window is mapped
+ * separately above the main range, and the main range is bounded by how
+ * much address space is actually mapped. fence_readable itself is static
+ * to that file, state and all; xbox_GetMappedSize() is the exported form
+ * of its main-range bound, documented for anything that dereferences an
+ * address it read out of guest memory. The two mapped-state checks
+ * fence_readable also makes (the window is up, the window's backing is
+ * present) have no exported form; this executor only runs on a live
+ * mapping, and the semaphore site keeps its own 0x1000 floor rather than
+ * fence_readable's per-thread XBOX_FS_BASE. */
+static int sem_va_mapped(uint32_t va, uint32_t bytes)
+{
+    if (va >= XBOX_CONTIG_BASE
+            && (uint64_t)va + bytes <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+        return 1;
+    return (size_t)va + bytes <= xbox_GetMappedSize();
+}
+
 /* NV097 methods this executor acts on. */
 /* Blending. The pair this title programs, read from its own pushbuffer
  * rather than guessed: BLEND_ENABLE written 1168 times and left on,
@@ -2301,7 +2320,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     s_sem_base_known = 1;
                 }
                 va = dma_resolve(s_sem_base + s_sem_offset);
-                if (va < 0x1000u || va + 4 > 0xFFFFFFFCu)
+                if (va < 0x1000u || !sem_va_mapped(va, 4))
                     va = 0;
             }
             if (va) {
