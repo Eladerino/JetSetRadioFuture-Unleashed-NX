@@ -2975,7 +2975,7 @@ static void peek_addresses(void)
         uint32_t va = (uint32_t)strtoul(tok, NULL, 0);
         uint32_t v;
         float f;
-        if (va < 0x1000u || va >= 0x04000000u)
+        if (va < 0x1000u || (uint64_t)va + 4 > xbox_guest_ram())
             continue;
         v = *(const uint32_t *)(mem + va);
         memcpy(&f, &v, 4);
@@ -3010,7 +3010,7 @@ static void peek_chain(void)
             cur = off;
             fprintf(stderr, "  [CHAIN] start 0x%08X\n", cur);
         } else {
-            if (cur < 0x1000u || cur + 4 >= 0x04000000u) {
+            if (cur < 0x1000u || (uint64_t)cur + 4 > xbox_guest_ram()) {
                 fprintf(stderr, "  [CHAIN] step %d: 0x%08X is not a guest"
                                 " pointer -- chain ends\n", step, cur);
                 return;
@@ -3021,7 +3021,7 @@ static void peek_chain(void)
         }
         step++;
     }
-    if (cur >= 0x1000u && cur + 4 < 0x04000000u)
+    if (cur >= 0x1000u && (uint64_t)cur + 4 <= xbox_guest_ram())
         fprintf(stderr, "  [CHAIN] final value at 0x%08X = 0x%08X\n",
                 cur, *(const uint32_t *)(mem + cur));
     fflush(stderr);
