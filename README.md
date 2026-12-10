@@ -6,7 +6,7 @@
 
 **This is the Nintendo Switch port of JSRF Unleashed, created by JuMatt. The original project lives at https://github.com/JuMatt/JetSetRadioFuture-Unleashed. This repository is the Switch port of it, and everything here builds on his work.**
 
-This page describes the current main branch, after the v0.5.6 release.
+This page describes the current main branch, after the v0.5.7 release.
 
 JSRF Unleashed NX runs the JSRF Unleashed recomp as a homebrew `.nro` on a
 modded Nintendo Switch running Atmosphère, launched through title takeover.
